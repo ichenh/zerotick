@@ -123,9 +123,16 @@ where
     T: Serialize + Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
+    timed_scan_item(name, run_diagnostic_blocking(name, task)).await
+}
+
+async fn timed_scan_item<T: Serialize>(
+    name: &'static str,
+    task: impl std::future::Future<Output = Result<T, String>>,
+) -> FullScanItem {
     let started = Instant::now();
     let timeout = Duration::from_secs(settings::get().full_scan_timeout_secs);
-    let outcome = match tokio::time::timeout(timeout, run_diagnostic_blocking(name, task)).await {
+    let outcome = match tokio::time::timeout(timeout, task).await {
         Ok(outcome) => outcome,
         Err(_) => Err(format!(
             "{name} scan timed out after {} seconds",
@@ -214,11 +221,7 @@ async fn execute_full_scan(app: AppHandle, request_id: Option<u64>) -> Result<Va
     tasks.spawn(async {
         (
             "bluetooth",
-            full_scan_item("bluetooth", || {
-                let report = bluetooth::diagnose_health()?;
-                Ok(bluetooth_status_event(report))
-            })
-            .await,
+            timed_scan_item("bluetooth", live_bluetooth_status()).await,
         )
     });
     tasks.spawn(async {
@@ -431,9 +434,19 @@ fn audio_findings(report: &AudioDiagReport) -> Vec<&'static str> {
     {
         findings.push("service_issue");
     }
+    if !report.role_errors.is_empty() {
+        findings.push("role_unknown");
+    }
     if report.playback.is_empty() {
         findings.push("no_playback");
     } else if let Some(output) = report.playback.iter().find(|device| device.is_default) {
+        if !output.multimedia_default {
+            findings.push(if report.playback.iter().any(|d| d.multimedia_default) {
+                "role_mismatch"
+            } else {
+                "role_unknown"
+            });
+        }
         if output.is_muted == Some(true) {
             findings.push("muted");
         }
@@ -443,9 +456,22 @@ fn audio_findings(report: &AudioDiagReport) -> Vec<&'static str> {
         if output.is_muted.is_none() || output.volume_percent.is_none() {
             findings.push("volume_unknown");
         }
-    } else {
+    } else if report.role_errors.is_empty() {
         findings.push("no_default_playback");
     }
+    if !report.capture.is_empty() {
+        let input = report.capture.iter().find(|d| d.is_default);
+        let media = report.capture.iter().find(|d| d.multimedia_default);
+        let finding = match (input, media) {
+            (Some(a), Some(b)) if a.id.eq_ignore_ascii_case(&b.id) => None,
+            (Some(_), Some(_)) => Some("role_mismatch"),
+            _ => Some("role_unknown"),
+        };
+        if let Some(issue) = finding.filter(|issue| !findings.contains(issue)) {
+            findings.push(issue);
+        }
+    }
+    findings.dedup();
     findings
 }
 
@@ -454,18 +480,22 @@ fn audio_repair_outcome(
     after: Option<&AudioDiagReport>,
     operation: &ScopedRepairResult,
 ) -> (AudioRepairOutcome, Vec<&'static str>) {
-    let Some(after) = after else {
+    let Some(after) =
+        after.filter(|report| !report.registry_fallback && report.service_error.is_none())
+    else {
         return (AudioRepairOutcome::Unverified, Vec::new());
     };
     let findings = audio_findings(after);
     if !operation.service_errors.is_empty() || operation.needs_admin || !findings.is_empty() {
         return (AudioRepairOutcome::NeedsAttention, findings);
     }
-    let was_faulty = before.is_some_and(|report| {
-        audio_findings(report)
-            .iter()
-            .any(|finding| *finding != "volume_unknown")
-    });
+    let was_faulty = before
+        .filter(|report| !report.registry_fallback && report.service_error.is_none())
+        .is_some_and(|report| {
+            audio_findings(report)
+                .iter()
+                .any(|finding| !matches!(*finding, "volume_unknown" | "role_unknown"))
+        });
     let outcome = if was_faulty && !operation.services_restarted.is_empty() {
         AudioRepairOutcome::Recovered
     } else {
@@ -484,36 +514,56 @@ fn scoped_repair(restarted: Vec<String>, errors: Vec<String>) -> ScopedRepairRes
 }
 
 #[tauri::command]
-pub async fn check_bluetooth(app: AppHandle) -> Result<BluetoothStatusEvent, String> {
-    let initial = run_diagnostic_blocking("bluetooth", || {
-        let report = bluetooth::diagnose()?;
-        Ok(bluetooth_status_event(report))
-    })
-    .await?;
-    let app_handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        match tokio::task::spawn_blocking(bluetooth::refresh_gatt_battery_levels).await {
-            Ok(Ok(Some(report))) => {
-                if let Err(error) =
-                    app_handle.emit("bluetooth-battery-refresh", bluetooth_status_event(report))
-                {
-                    utils::logging::warn(format!("emit bluetooth-battery-refresh failed: {error}"));
-                }
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) => {
-                utils::logging::info(format!("Bluetooth live battery refresh skipped: {error}"));
-            }
-            Err(error) => utils::logging::warn(format!(
-                "Bluetooth live battery refresh task terminated: {error}"
-            )),
+pub async fn check_bluetooth() -> Result<BluetoothStatusEvent, String> {
+    run_diagnostic_blocking("bluetooth", bluetooth::diagnose)
+        .await
+        .map(bluetooth_status_event)
+}
+
+type BluetoothQuery = tokio::sync::watch::Receiver<Option<Result<BluetoothStatusEvent, String>>>;
+static BLUETOOTH_QUERY: AsyncMutex<Option<BluetoothQuery>> = AsyncMutex::const_new(None);
+
+// A slow WinRT peripheral must consume at most one diagnostic permit even
+// when the full scan, a panel and retries all wait for the same evidence.
+async fn live_bluetooth_status() -> Result<BluetoothStatusEvent, String> {
+    let mut receiver = {
+        let mut slot = BLUETOOTH_QUERY.lock().await;
+        if let Some(query) = slot
+            .as_ref()
+            .filter(|query| query.borrow().is_none() && query.has_changed().is_ok())
+        {
+            query.clone()
+        } else {
+            let (sender, receiver) = tokio::sync::watch::channel(None);
+            *slot = Some(receiver.clone());
+            tokio::spawn(async move {
+                let result = run_diagnostic_blocking("bluetooth_live", bluetooth::diagnose_live)
+                    .await
+                    .map(bluetooth_status_event);
+                let _ = sender.send(Some(result));
+            });
+            receiver
         }
-    });
-    Ok(initial)
+    };
+    receiver
+        .changed()
+        .await
+        .map_err(|_| "Bluetooth query stopped")?;
+    let result = receiver.borrow_and_update().clone();
+    result.ok_or_else(|| "Bluetooth result unavailable".to_string())?
+}
+
+#[tauri::command]
+pub async fn check_bluetooth_live() -> Result<BluetoothStatusEvent, String> {
+    let limit = Duration::from_secs(settings::get().system_query_timeout_secs);
+    tokio::time::timeout(limit, live_bluetooth_status())
+        .await
+        .map_err(|_| "Bluetooth live query timed out")?
 }
 
 fn bluetooth_status_event(report: bluetooth::BluetoothReport) -> BluetoothStatusEvent {
     BluetoothStatusEvent {
+        instance_actions: crate::devices::instance_actions_supported(),
         timestamp: Local::now().to_rfc3339(),
         healthy: !report.has_issues(),
         bthserv_state: report.bthserv_state,
@@ -526,12 +576,16 @@ fn bluetooth_status_event(report: bluetooth::BluetoothReport) -> BluetoothStatus
 
 #[tauri::command]
 pub async fn bluetooth_remove_device(instance_id: String) -> Result<(), String> {
-    run_blocking(move || bluetooth::remove_device(&instance_id)).await
+    let result = run_blocking(move || bluetooth::remove_device(&instance_id)).await;
+    *BLUETOOTH_QUERY.lock().await = None;
+    result
 }
 
 #[tauri::command]
 pub async fn bluetooth_reconnect_device(instance_id: String) -> Result<(), String> {
-    run_blocking(move || bluetooth::reconnect_device(&instance_id)).await
+    let result = run_blocking(move || bluetooth::reconnect_device(&instance_id)).await;
+    *BLUETOOTH_QUERY.lock().await = None;
+    result
 }
 
 #[tauri::command]
@@ -541,6 +595,7 @@ pub async fn repair_bluetooth() -> Result<ScopedRepairResult, String> {
         Ok(scoped_repair(ok, err))
     })
     .await?;
+    *BLUETOOTH_QUERY.lock().await = None;
     Ok(result)
 }
 
@@ -586,8 +641,36 @@ pub async fn diagnose_audio() -> Result<AudioDiagReport, String> {
 }
 
 #[tauri::command]
+pub async fn open_sound_settings() -> Result<(), String> {
+    open_settings_page(utils::windows_host::SettingsPage::Sound).await
+}
+
+#[tauri::command]
+pub async fn open_bluetooth_settings() -> Result<(), String> {
+    open_settings_page(utils::windows_host::SettingsPage::Bluetooth).await
+}
+
+async fn open_settings_page(page: utils::windows_host::SettingsPage) -> Result<(), String> {
+    let limit = Duration::from_secs(settings::get().system_query_timeout_secs);
+    tokio::time::timeout(
+        limit,
+        run_blocking(move || utils::windows_host::open_settings(page)),
+    )
+    .await
+    .map_err(|_| "windows_settings:timeout".to_string())?
+}
+
+#[tauri::command]
 pub async fn set_default_audio_device(device_id: String, kind: String) -> Result<(), String> {
-    run_service_repair(move || audio::set_default_device(&device_id, &kind)).await
+    let limit = Duration::from_secs(settings::get().system_query_timeout_secs);
+    let deadline = Instant::now() + limit;
+    // Timing out the IPC wait must not release the worker's mutation lock.
+    tokio::time::timeout(
+        limit,
+        run_service_repair(move || audio::set_default_device(&device_id, &kind, deadline)),
+    )
+    .await
+    .map_err(|_| "Audio default change timed out; outcome unconfirmed".to_owned())?
 }
 
 #[tauri::command]
@@ -596,8 +679,22 @@ pub async fn set_audio_mode(device_id: String, kind: String, mode: String) -> Re
 }
 
 #[tauri::command]
-pub async fn set_audio_volume(device_id: String, percent: u8) -> Result<(), String> {
+pub async fn set_audio_volume(
+    device_id: String,
+    percent: u8,
+) -> Result<audio::VolumeChange, String> {
     run_service_repair(move || audio::set_endpoint_volume(&device_id, percent)).await
+}
+
+#[tauri::command]
+pub async fn step_audio_volume(
+    device_id: String,
+    kind: String,
+    displayed: audio::VolumeStep,
+    increase: bool,
+) -> Result<audio::VolumeChange, String> {
+    run_service_repair(move || audio::step_endpoint_volume(&device_id, &kind, displayed, increase))
+        .await
 }
 
 #[tauri::command]
@@ -642,12 +739,16 @@ pub async fn diagnose_usb() -> Result<UsbDiagReport, String> {
 }
 
 #[tauri::command]
-pub async fn diagnose_usb_progressive(app: AppHandle) -> Result<UsbDiagReport, String> {
+pub async fn diagnose_usb_progressive(
+    app: AppHandle,
+    request_id: u64,
+) -> Result<UsbDiagReport, String> {
     let initial = run_diagnostic_blocking("usb_quick", usb_storage::diagnose_quick).await?;
     tauri::async_runtime::spawn(async move {
         match run_diagnostic_blocking("usb", usb_storage::diagnose).await {
             Ok(report) => {
-                if let Err(error) = app.emit("usb-storage-refresh", report) {
+                let payload = json!({ "request_id": request_id, "report": report });
+                if let Err(error) = app.emit("usb-storage-refresh", payload) {
                     utils::logging::warn(format!("emit usb-storage-refresh failed: {error}"));
                 }
             }
@@ -655,7 +756,8 @@ pub async fn diagnose_usb_progressive(app: AppHandle) -> Result<UsbDiagReport, S
                 utils::logging::warn(format!(
                     "USB complete background diagnostic failed: {error}"
                 ));
-                if let Err(emit_error) = app.emit("usb-storage-refresh-error", &error) {
+                let payload = json!({ "request_id": request_id, "error": error });
+                if let Err(emit_error) = app.emit("usb-storage-refresh-error", payload) {
                     utils::logging::warn(format!(
                         "emit usb-storage-refresh-error failed: {emit_error}"
                     ));
@@ -667,8 +769,12 @@ pub async fn diagnose_usb_progressive(app: AppHandle) -> Result<UsbDiagReport, S
 }
 
 #[tauri::command]
-pub async fn usb_locking_processes(drive_letter: String) -> Result<Vec<LockingProcess>, String> {
-    run_blocking(move || usb_storage::find_locking_processes(&drive_letter)).await
+pub async fn usb_locking_processes(
+    drive_letter: String,
+    expected_volume_id: String,
+) -> Result<Vec<LockingProcess>, String> {
+    run_blocking(move || usb_storage::find_locking_processes(&drive_letter, &expected_volume_id))
+        .await
 }
 
 #[tauri::command]
@@ -676,23 +782,38 @@ pub async fn usb_close_process(
     pid: u32,
     drive_letter: String,
     expected_process_name: String,
+    expected_started_at: String,
+    expected_volume_id: String,
 ) -> Result<usb_storage::UsbCloseProcessResult, String> {
     run_blocking(move || {
-        usb_storage::request_close_process(pid, &drive_letter, &expected_process_name)
+        usb_storage::request_close_process(
+            pid,
+            &drive_letter,
+            &expected_process_name,
+            &expected_started_at,
+            &expected_volume_id,
+        )
     })
     .await
 }
 
 #[tauri::command]
-pub async fn usb_open_volume(drive_letter: String) -> Result<(), String> {
-    run_blocking(move || usb_storage::open_volume(&drive_letter)).await
+pub async fn usb_open_volume(
+    drive_letter: String,
+    expected_volume_id: String,
+) -> Result<(), String> {
+    run_blocking(move || usb_storage::open_volume(&drive_letter, &expected_volume_id)).await
 }
 
 #[tauri::command]
-pub async fn usb_eject(drive_letter: String) -> Result<usb_storage::UsbEjectResult, String> {
-    let result = run_blocking(move || usb_storage::eject_drive(&drive_letter)).await?;
+pub async fn usb_eject(
+    drive_letter: String,
+    expected_volume_id: String,
+) -> Result<usb_storage::UsbEjectResult, String> {
+    let result =
+        run_blocking(move || usb_storage::eject_drive(&drive_letter, &expected_volume_id)).await;
     usb_storage::invalidate_diagnostic_cache();
-    Ok(result)
+    result
 }
 
 #[tauri::command]
@@ -701,11 +822,22 @@ pub async fn usb_format_volume(
     filesystem: String,
     label: String,
     full: bool,
+    expected_volume_id: String,
+    snapshot: usb_storage::FormatSnapshot,
 ) -> Result<(), String> {
-    run_blocking(move || usb_storage::format_volume(&drive_letter, &filesystem, &label, full))
-        .await?;
+    let result = run_blocking(move || {
+        usb_storage::format_volume(
+            &drive_letter,
+            &filesystem,
+            &label,
+            full,
+            &expected_volume_id,
+            snapshot,
+        )
+    })
+    .await;
     usb_storage::invalidate_diagnostic_cache();
-    Ok(())
+    result
 }
 
 #[tauri::command]
@@ -794,25 +926,31 @@ pub async fn run_repair(app: AppHandle) -> Result<RepairResult, String> {
 }
 
 #[tauri::command]
-pub fn get_device_history() -> Vec<DeviceEvent> {
-    history::list()
+pub async fn get_device_history() -> Result<Vec<DeviceEvent>, String> {
+    run_blocking(history::list).await
 }
 
 #[tauri::command]
-pub fn clear_device_history() -> Result<(), String> {
-    history::clear()
+pub async fn clear_device_history() -> Result<(), String> {
+    run_blocking(history::clear).await
 }
 
 #[tauri::command]
-pub fn export_device_history(app: AppHandle, format: String) -> Result<String, String> {
+pub async fn export_device_history(app: AppHandle, format: String) -> Result<String, String> {
+    run_blocking(move || export_history_file(app, format)).await
+}
+
+fn export_history_file(app: AppHandle, format: String) -> Result<String, String> {
     let locale = settings::get().locale;
-    if history::list().is_empty() {
+    let items = history::list()?;
+    if items.is_empty() {
         return Err(i18n::export_error(&locale, "empty"));
     }
 
     let (content, ext, label) = match format.as_str() {
-        "csv" => (history::export_csv()?, "csv", "CSV"),
-        _ => (history::export_json()?, "json", "JSON"),
+        "csv" => (history::export_csv(&items), "csv", "CSV"),
+        "json" => (history::export_json(&items)?, "json", "JSON"),
+        _ => return Err("Unsupported export format".into()),
     };
 
     let stamp = Local::now().format("%Y%m%d_%H%M%S");
@@ -861,7 +999,19 @@ pub fn save_settings(app: AppHandle, settings: AppSettings) -> Result<AppSetting
     let startup_mode_changed = previous.launch_at_startup != saved.launch_at_startup
         || previous.run_as_admin != saved.run_as_admin;
     if startup_mode_changed && !(saved.launch_at_startup && saved.run_as_admin && !is_elevated()) {
-        autostart::sync(&app, saved.launch_at_startup, saved.run_as_admin)?;
+        if let Err(error) = autostart::sync(&app, saved.launch_at_startup, saved.run_as_admin) {
+            // Leave the failed change retryable. A persisted preference alone is
+            // not evidence that Windows changed the registration.
+            if let Err(cause) = settings::save(previous.clone()) {
+                utils::logging::error(format!("Rollback startup settings failed: {cause}"));
+            }
+            if let Err(cause) =
+                autostart::sync(&app, previous.launch_at_startup, previous.run_as_admin)
+            {
+                utils::logging::warn(format!("Restore startup registration failed: {cause}"));
+            }
+            return Err(error);
+        }
     }
     if previous.locale != saved.locale {
         crate::tray::refresh_locale(&app);
@@ -899,13 +1049,14 @@ pub async fn release_port(
     pid: u32,
     expected_process_name: String,
     port: u16,
+    scan_id: String,
 ) -> Result<(), String> {
-    run_blocking(move || ports::release_pid(pid, &expected_process_name, port)).await
+    run_blocking(move || ports::release_pid(pid, &expected_process_name, port, &scan_id)).await
 }
 
 #[tauri::command]
-pub async fn release_releasable_ports() -> Result<ReleaseReport, String> {
-    run_blocking(ports::release_all_releasable).await
+pub async fn release_releasable_ports(scan_id: String) -> Result<ReleaseReport, String> {
+    run_blocking(move || ports::release_all_releasable(&scan_id)).await
 }
 
 #[cfg(test)]
@@ -916,6 +1067,10 @@ mod tests {
 
     fn playback_report(muted: Option<bool>, volume: Option<u8>) -> AudioDiagReport {
         AudioDiagReport {
+            one_click_available: true,
+            registry_fallback: false,
+            service_error: None,
+            role_errors: Vec::new(),
             services: ServicesReport {
                 services: crate::services::AUDIO
                     .iter()
@@ -935,8 +1090,12 @@ mod tests {
                 kind: "playback".into(),
                 category: "speakers".into(),
                 is_default: true,
+                multimedia_default: true,
+                registry_only: false,
+                mapper_hint: false,
                 mode: "shared".into(),
                 volume_percent: volume,
+                volume_step: None,
                 is_muted: muted,
             }],
             capture: Vec::new(),
@@ -949,6 +1108,14 @@ mod tests {
             service_errors: Vec::new(),
             needs_admin: false,
         }
+    }
+
+    #[test]
+    fn registry_only_audio_is_not_verification() {
+        let mut report = playback_report(Some(false), Some(65));
+        report.registry_fallback = true;
+        let (outcome, _) = audio_repair_outcome(None, Some(&report), &completed_audio_operation());
+        assert_eq!(outcome, AudioRepairOutcome::Unverified);
     }
 
     #[test]
@@ -980,6 +1147,51 @@ mod tests {
         let mut after = playback_report(Some(false), Some(40));
         after.playback[0].is_default = false;
         assert_eq!(audio_findings(&after), ["no_default_playback"]);
+    }
+
+    #[test]
+    fn audio_unavailable_metadata_never_proves_recovery() {
+        let good = playback_report(Some(false), Some(40));
+        let mut partial = playback_report(Some(false), Some(40));
+        let op = completed_audio_operation();
+        partial
+            .role_errors
+            .push("GetDefaultAudioEndpoint failed".into());
+        partial.playback[0].is_default = false;
+        assert_eq!(audio_findings(&partial), ["role_unknown"]);
+        assert_eq!(
+            audio_repair_outcome(Some(&partial), Some(&good), &op).0,
+            AudioRepairOutcome::Ready
+        );
+        assert_eq!(
+            audio_repair_outcome(Some(&good), Some(&partial), &op).0,
+            AudioRepairOutcome::NeedsAttention
+        );
+        partial.service_error = Some("Access denied".into());
+        assert_eq!(
+            audio_repair_outcome(Some(&good), Some(&partial), &op).0,
+            AudioRepairOutcome::Unverified
+        );
+    }
+
+    #[test]
+    fn audio_capture_roles_must_agree_when_inputs_are_present() {
+        let mut report = playback_report(Some(false), Some(50));
+        assert!(audio_findings(&report).is_empty());
+        let mut mic = report.playback[0].clone();
+        mic.id = "mic".into();
+        mic.kind = "capture".into();
+        mic.multimedia_default = false;
+        report.capture.push(mic.clone());
+        assert_eq!(audio_findings(&report), ["role_unknown"]);
+        mic.id = "dock".into();
+        mic.is_default = false;
+        mic.multimedia_default = true;
+        report.capture.push(mic);
+        assert_eq!(audio_findings(&report), ["role_mismatch"]);
+        report.capture[0].is_default = false;
+        report.capture[1].is_default = true;
+        assert!(audio_findings(&report).is_empty());
     }
 
     #[test]

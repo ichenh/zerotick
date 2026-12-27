@@ -1,4 +1,4 @@
-import { bundles, LOCALE_OPTIONS } from "../../src/i18n.js";
+import { loadLocaleBundle, LOCALE_OPTIONS } from "../../src/i18n.js";
 import { ALL_LANGUAGE_OPTIONS } from "../../src/locales/catalog.js";
 import fs from "node:fs";
 
@@ -18,7 +18,7 @@ function placeholders(value) {
   return [...String(value).matchAll(/\{\w+\}/g)].map((match) => match[0]).sort();
 }
 
-const english = flatten(bundles.en);
+const english = flatten(await loadLocaleBundle("en"));
 const expectedKeys = Object.keys(english).sort();
 const failures = [];
 
@@ -55,7 +55,7 @@ for (const locale of ALL_LANGUAGE_OPTIONS) {
 }
 
 for (const { code } of LOCALE_OPTIONS) {
-  const bundle = bundles[code];
+  const bundle = await loadLocaleBundle(code);
   if (!bundle) {
     failures.push(`${code}: locale option has no bundle`);
     continue;

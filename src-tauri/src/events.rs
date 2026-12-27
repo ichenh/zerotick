@@ -60,6 +60,7 @@ pub struct BluetoothDeviceEntry {
 /// 蓝牙诊断结果 — 通过 `bluetooth-status` 通道推送
 #[derive(Debug, Clone, Serialize)]
 pub struct BluetoothStatusEvent {
+    pub instance_actions: bool,
     pub timestamp: String,
     pub healthy: bool,
     pub bthserv_state: Option<String>,

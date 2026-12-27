@@ -6,10 +6,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use windows::Win32::Foundation::{GetLastError, ERROR_TIMEOUT, HANDLE};
 use windows::Win32::NetworkManagement::IpHelper::{
     Icmp6CreateFile, Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
-    ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY, IP_DEST_HOST_UNREACHABLE, IP_DEST_NET_UNREACHABLE,
-    IP_DEST_PORT_UNREACHABLE, IP_DEST_PROT_UNREACHABLE, IP_DEST_UNREACHABLE, IP_PACKET_TOO_BIG,
-    IP_PARAM_PROBLEM, IP_REQ_TIMED_OUT, IP_SUCCESS, IP_TIME_EXCEEDED, IP_TTL_EXPIRED_REASSEM,
-    IP_TTL_EXPIRED_TRANSIT,
+    IcmpSendEcho2Ex, ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY, IP_DEST_HOST_UNREACHABLE,
+    IP_DEST_NET_UNREACHABLE, IP_DEST_PORT_UNREACHABLE, IP_DEST_PROT_UNREACHABLE,
+    IP_DEST_UNREACHABLE, IP_PACKET_TOO_BIG, IP_PARAM_PROBLEM, IP_REQ_TIMED_OUT, IP_SUCCESS,
+    IP_TIME_EXCEEDED, IP_TTL_EXPIRED_REASSEM, IP_TTL_EXPIRED_TRANSIT,
 };
 use windows::Win32::Networking::WinSock::{
     AF_INET6, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN6, SOCKADDR_IN6_0,
@@ -131,27 +131,52 @@ fn ipv6_native_words(ip: Ipv6Addr) -> [u16; 8] {
     std::array::from_fn(|index| u16::from_ne_bytes([bytes[index * 2], bytes[index * 2 + 1]]))
 }
 
-pub fn ping(host: &str) -> Option<bool> {
+pub(super) fn ping(host: &str, source: Option<&str>) -> Option<bool> {
     let (address, scope) = parse_target(host)?;
+    let source = match source {
+        Some(value) => Some(parse_target(value)?),
+        None => None,
+    };
     let mut buffer: ReplyBuffer = [0; 32];
     let buffer_size = size_of_val(&buffer) as u32;
     match address {
         IpAddr::V4(ip) => {
+            let source = match source {
+                Some((IpAddr::V4(source), _)) => Some(ipv4_native(source)),
+                Some(_) => return None,
+                None => None,
+            };
             let handle = IcmpHandle(unsafe { IcmpCreateFile() }.ok()?);
             let target = ipv4_native(ip);
             // All pointers refer to live, aligned storage until this synchronous
             // call returns; no event/APC or detached work is involved.
             let count = unsafe {
-                IcmpSendEcho(
-                    handle.0,
-                    target,
-                    PAYLOAD.as_ptr().cast(),
-                    PAYLOAD.len() as u16,
-                    None,
-                    buffer.as_mut_ptr().cast(),
-                    buffer_size,
-                    TIMEOUT_MS,
-                )
+                match source {
+                    Some(source) => IcmpSendEcho2Ex(
+                        handle.0,
+                        None,
+                        None,
+                        None,
+                        source,
+                        target,
+                        PAYLOAD.as_ptr().cast(),
+                        PAYLOAD.len() as u16,
+                        None,
+                        buffer.as_mut_ptr().cast(),
+                        buffer_size,
+                        TIMEOUT_MS,
+                    ),
+                    None => IcmpSendEcho(
+                        handle.0,
+                        target,
+                        PAYLOAD.as_ptr().cast(),
+                        PAYLOAD.len() as u16,
+                        None,
+                        buffer.as_mut_ptr().cast(),
+                        buffer_size,
+                        TIMEOUT_MS,
+                    ),
+                }
             };
             if count == 0 {
                 return call_failure(unsafe { GetLastError() }.0);
@@ -177,8 +202,12 @@ pub fn ping(host: &str) -> Option<bool> {
             outcome
         }
         IpAddr::V6(ip) => {
+            let source = match source {
+                Some((IpAddr::V6(source), zone)) => ipv6_socket(source, zone),
+                Some(_) => return None,
+                None => ipv6_socket(Ipv6Addr::UNSPECIFIED, 0),
+            };
             let handle = IcmpHandle(unsafe { Icmp6CreateFile() }.ok()?);
-            let source = ipv6_socket(Ipv6Addr::UNSPECIFIED, 0);
             let destination = ipv6_socket(ip, scope);
             let count = unsafe {
                 Icmp6SendEcho2(

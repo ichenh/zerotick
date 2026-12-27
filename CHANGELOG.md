@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.21] - 2026-12-27
+
+### Added
+
+- 音频面板增加按设备实际档位调节音量的按钮。驱动支持时可以逐档增减，百分比滑块会显示设备回读的值。
+- 增加 Windows 声音设置入口和仅使用公开音频接口的构建选项。用户从系统设置返回后，应用重新检测播放和录音设备。
+- USB 存储面板增加磁盘健康告警，分别显示多分区和读卡器各插槽的可用性、锁定状态与操作范围。
+
+### Changed
+
+- USB 拓扑、BitLocker、VPN、蓝牙、设备管理、系统服务和蓝屏取证等功能采用 Windows 原生接口或直接使用 WMI。应用运行、开发启动和发布流程移除了对 PowerShell 的直接调用。
+- USB 格式化、占用程序检查和安全弹出在操作前复核目标身份。关闭请求保留应用提示保存或拒绝关闭的机会，格式化和弹出后分别核对卷状态与移除结果。
+- 默认设备一键切换使用独立兼容进程，并复核常规与多媒体角色。切换期间出现其他选择、设备断开或无法确认结果时，应用提示用户复查。
+- 持续集成增加原生功能的界面模拟测试和禁用非公开音频接口的构建测试。
+
+### Fixed
+
+- 修正多网卡共用网关、VPN 接口编号复用、蓝牙断开后迟到的电量数据及过期扫描结果造成的状态误判。
+- 修正部分声卡驱动只支持单项控制、延迟返回状态或使用非线性音量档位时的显示和验证问题。
+- 修正 UASP 磁盘、空读卡器、复合存储设备及热插拔时的关联错误。无法确认受影响设备范围时停止操作，防止格式化受保护的特殊分区。
+- 加强设备驱动修复、系统服务恢复和端口释放的目标复核，避免旧检测结果作用于已变化的设备或进程。
+
 ## [0.2.12] - 2026-09-07
 
 ### Added
@@ -328,7 +350,8 @@ CLI 版核心诊断模块。
 
 项目初始化。
 
-[Unreleased]: https://github.com/ichenh/zerotick/compare/v0.2.12...HEAD
+[Unreleased]: https://github.com/ichenh/zerotick/compare/v0.2.21...HEAD
+[0.2.21]: https://github.com/ichenh/zerotick/compare/v0.2.12...v0.2.21
 [0.2.12]: https://github.com/ichenh/zerotick/compare/v0.2.11...v0.2.12
 [0.2.5]: https://github.com/ichenh/zerotick/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/ichenh/zerotick/compare/v0.2.2...v0.2.4

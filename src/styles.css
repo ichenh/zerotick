@@ -340,6 +340,12 @@ input {
   flex-shrink: 0;
 }
 
+#page-audio .toolbar-actions {
+  flex-shrink: 1;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
 .toolbar-end {
   justify-content: flex-end;
 }
@@ -757,6 +763,12 @@ input {
   border: 1px solid var(--stroke-strong);
   border-radius: 10px;
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.28);
+}
+
+.confirmation-list {
+  max-height: 38vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
 }
 
 .format-dialog::backdrop {
@@ -1423,11 +1435,46 @@ html.show-advanced .toolkit-device-info .result-muted {
 }
 
 .audio-volume-control {
-  display: grid;
-  grid-template-columns: auto minmax(80px, 1fr) 38px auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin-top: 10px;
+}
+
+.audio-level-track {
+  display: flex;
+  flex: 1 1 180px;
+  min-width: 0;
+  gap: 5px;
+  align-items: center;
+}
+
+.audio-level-track .btn-audio-step {
+  flex: 0 0 28px;
+  padding: 0;
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.audio-step-value {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.audio-level-reading {
+  display: grid;
+  justify-items: end;
+  max-width: 42%;
+  font-variant-numeric: tabular-nums;
+}
+
+.audio-level-reading .audio-step-value {
+  color: var(--text-secondary);
+  font-size: 11px;
 }
 
 .audio-control-label,
@@ -1437,12 +1484,14 @@ html.show-advanced .toolkit-device-info .result-muted {
 }
 
 .audio-volume-value {
+  min-width: 38px;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
 .audio-volume-slider {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   accent-color: var(--accent);
 }
 
@@ -1690,14 +1739,6 @@ html.show-advanced .toolkit-device-info .result-muted {
     justify-content: flex-start;
   }
 
-  .audio-volume-control {
-    grid-template-columns: auto minmax(72px, 1fr) 38px;
-  }
-
-  .audio-volume-control .btn-audio-mute {
-    grid-column: 1 / -1;
-    justify-self: start;
-  }
 }
 
 .device-row:last-child {

@@ -11,8 +11,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::TaskScheduler::{
     IExecAction, ILogonTrigger, ITaskFolder, ITaskService, TaskScheduler, TASK_ACTION_EXEC,
-    TASK_CREATE_OR_UPDATE, TASK_INSTANCES_IGNORE_NEW, TASK_LOGON_INTERACTIVE_TOKEN,
-    TASK_RUNLEVEL_HIGHEST, TASK_TRIGGER_LOGON,
+    TASK_CREATE, TASK_INSTANCES_IGNORE_NEW, TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_HIGHEST,
+    TASK_TRIGGER_LOGON, TASK_UPDATE,
 };
 use windows::Win32::System::Variant::VARIANT;
 
@@ -64,38 +64,60 @@ fn set_last_error(error: Option<String>) {
 }
 
 fn enable_elevated_startup(app: &AppHandle) -> Result<(), String> {
-    register_elevated_task().map_err(|error| {
+    let created = register_elevated_task().map_err(|error| {
         format!("AUTOSTART_TASK_FAILED: Windows 无法建立最高权限登录任务: {error}")
     })?;
+    finish_elevated_startup(
+        created,
+        disable_standard_startup(app),
+        disable_elevated_task,
+    )
+}
 
-    if let Err(error) = disable_standard_startup(app) {
-        let _ = disable_elevated_task();
-        return Err(format!(
-            "AUTOSTART_TASK_FAILED: 无法移除旧的普通自启项，已回滚管理员自启任务: {error}"
-        ));
-    }
-    Ok(())
+fn finish_elevated_startup(
+    created: bool,
+    removal: Result<(), String>,
+    rollback: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let Err(error) = removal else {
+        return Ok(());
+    };
+    // Never remove an existing logon task after a failed sync.
+    let outcome = if created {
+        match rollback() {
+            Ok(()) => "已移除本次新建的管理员自启任务".to_owned(),
+            Err(reason) => format!("无法撤销新建的管理员自启任务（{reason}）"),
+        }
+    } else {
+        "已保留现有管理员自启任务".to_owned()
+    };
+    Err(format!(
+        "AUTOSTART_TASK_FAILED: 无法移除旧的普通自启项，{outcome}: {error}"
+    ))
 }
 
 fn enable_standard_startup(app: &AppHandle) -> Result<(), String> {
-    app.autolaunch().enable().map_err(|error| {
+    let manager = app.autolaunch();
+    manager.enable().map_err(|error| {
         format!("AUTOSTART_STANDARD_FAILED: Windows 无法建立当前用户启动项: {error}")
-    })
+    })?;
+    match manager.is_enabled() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("AUTOSTART_STANDARD_FAILED: Windows 未启用当前用户启动项".into()),
+        Err(error) => Err(format!(
+            "AUTOSTART_STANDARD_FAILED: 无法确认当前用户启动项: {error}"
+        )),
+    }
 }
 
 fn disable_standard_startup(app: &AppHandle) -> Result<(), String> {
     let manager = app.autolaunch();
     match manager.is_enabled() {
-        Ok(true) => match manager.disable() {
-            Ok(()) => Ok(()),
-            Err(error) if is_not_found_message(&error.to_string()) => {
-                logging::warn("检测到失效的普通自启项，已按未启用处理");
-                Ok(())
-            }
-            Err(error) => Err(format!(
-                "AUTOSTART_STANDARD_FAILED: Windows 无法移除当前用户启动项: {error}"
-            )),
-        },
+        Ok(true) => {
+            let removed = manager.disable().map_err(|error| error.to_string());
+            let enabled = manager.is_enabled().map_err(|error| error.to_string());
+            confirm_standard_removal(removed, enabled)
+        }
         Ok(false) => Ok(()),
         Err(error) => Err(format!(
             "AUTOSTART_STANDARD_FAILED: Windows 无法读取当前用户启动项: {error}"
@@ -103,9 +125,24 @@ fn disable_standard_startup(app: &AppHandle) -> Result<(), String> {
     }
 }
 
-fn is_not_found_message(message: &str) -> bool {
-    let lower = message.to_lowercase();
-    message.contains("找不到") || lower.contains("not found") || lower.contains("cannot find")
+fn confirm_standard_removal(
+    result: Result<(), String>,
+    enabled: Result<bool, String>,
+) -> Result<(), String> {
+    if matches!(enabled, Ok(false)) {
+        if let Err(error) = result {
+            logging::warn(format!("普通自启移除时返回错误，但已复核未启用: {error}"));
+        }
+        return Ok(());
+    }
+    let cause = enabled.err().unwrap_or_else(|| "启动项仍然启用".to_owned());
+    let detail = result
+        .err()
+        .map(|reason| format!(" ({reason})"))
+        .unwrap_or_default();
+    Err(format!(
+        "AUTOSTART_STANDARD_FAILED: 无法确认普通自启已停用: {cause}{detail}"
+    ))
 }
 
 fn with_task_scheduler<T>(
@@ -142,6 +179,12 @@ fn current_task_user(service: &ITaskService) -> windows::core::Result<String> {
     unsafe {
         let user = service.ConnectedUser()?.to_string();
         let domain = service.ConnectedDomain()?.to_string();
+        if user.trim().is_empty() {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_INVALIDARG,
+                "无法确认当前登录用户",
+            ));
+        }
         if domain.is_empty() || user.contains('\\') {
             Ok(user)
         } else {
@@ -162,7 +205,20 @@ fn current_user_task_name(service: &ITaskService) -> windows::core::Result<Strin
     Ok(format!("{ELEVATED_TASK_PREFIX} - {safe_user}"))
 }
 
-fn register_elevated_task() -> Result<(), String> {
+fn task_present(result: windows::core::Result<()>) -> windows::core::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error)
+            if error.code() == windows::core::HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) =>
+        {
+            Ok(false)
+        }
+        // SCHED_E_ACCOUNT_INFORMATION_NOT_SET is not evidence of absence.
+        Err(error) => Err(error),
+    }
+}
+
+fn register_elevated_task() -> Result<bool, String> {
     let executable =
         std::env::current_exe().map_err(|error| format!("无法读取 ZeroTick 程序路径: {error}"))?;
     let executable = executable.to_string_lossy().into_owned();
@@ -174,6 +230,8 @@ fn register_elevated_task() -> Result<(), String> {
     with_task_scheduler(|service, root| unsafe {
         let user = current_task_user(service)?;
         let task_name = current_user_task_name(service)?;
+        let name = BSTR::from(task_name.as_str());
+        let existed = task_present(root.GetTask(&name).map(|_| ()))?;
         let definition = service.NewTask(0)?;
 
         let registration = definition.RegistrationInfo()?;
@@ -212,15 +270,21 @@ fn register_elevated_task() -> Result<(), String> {
 
         let empty = VARIANT::default();
         root.RegisterTaskDefinition(
-            &BSTR::from(task_name.as_str()),
+            &name,
             &definition,
-            TASK_CREATE_OR_UPDATE.0,
+            // Refuse a create/update race instead of replacing another task
+            // and mistaking it for one we can roll back.
+            if existed {
+                TASK_UPDATE.0
+            } else {
+                TASK_CREATE.0
+            },
             &empty,
             &empty,
             TASK_LOGON_INTERACTIVE_TOKEN,
             &empty,
         )?;
-        Ok(())
+        Ok(!existed)
     })
 }
 
@@ -228,16 +292,57 @@ fn disable_elevated_task() -> Result<(), String> {
     with_task_scheduler(|service, root| unsafe {
         let task_name = current_user_task_name(service)?;
         let name = BSTR::from(task_name.as_str());
-        match root.GetTask(&name) {
-            Ok(_) => root.DeleteTask(&name, 0),
-            Err(error)
-                if error.code() == windows::core::HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
-                    || error.code() == windows::core::HRESULT(0x8004_130f_u32 as i32) =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error),
+        if task_present(root.GetTask(&name).map(|_| ()))? {
+            root.DeleteTask(&name, 0)?;
         }
+        Ok(())
     })
     .map_err(|error| format!("AUTOSTART_TASK_FAILED: Windows 无法移除最高权限登录任务: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_task_is_distinct_from_denied_or_broken_account() {
+        use windows::core::{Error, HRESULT};
+        assert!(task_present(Ok(())).unwrap());
+        assert!(!task_present(Err(Error::from_hresult(HRESULT::from_win32(
+            ERROR_FILE_NOT_FOUND.0
+        ))))
+        .unwrap());
+        for hr in [
+            windows::Win32::Foundation::E_ACCESSDENIED,
+            HRESULT(0x8004_130f_u32 as i32),
+        ] {
+            assert_eq!(
+                task_present(Err(Error::from_hresult(hr)))
+                    .unwrap_err()
+                    .code(),
+                hr
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_only_applies_to_new_tasks_and_reports_secondary_failures() {
+        assert!(finish_elevated_startup(false, Err("failed".into()), || panic!()).is_err());
+        assert!(finish_elevated_startup(true, Ok(()), || panic!()).is_ok());
+        let failure =
+            finish_elevated_startup(true, Err("initial".into()), || Err("rollback".into()))
+                .unwrap_err();
+        assert!(failure.contains("initial") && failure.contains("rollback"));
+    }
+
+    #[test]
+    fn localized_messages_never_substitute_for_a_readback() {
+        assert!(confirm_standard_removal(Ok(()), Ok(true)).is_err());
+        for message in ["not found", "找不到", "nicht gefunden"] {
+            assert!(
+                confirm_standard_removal(Err(message.into()), Err("access denied".into())).is_err()
+            );
+            assert!(confirm_standard_removal(Err(message.into()), Ok(false)).is_ok());
+        }
+    }
 }

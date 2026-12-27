@@ -64,11 +64,26 @@ function rawErrorText(error) {
   return String(error ?? "").trim() || "Unknown error";
 }
 
+const uncertainUsbScope = /usb_eject:(ambiguous_member|ambiguous_volume|partitions_changed|partitions_unavailable|incomplete_disk|incomplete_member|volume_identity_unavailable|node_unavailable)/i;
+
 function userErrorMessage(error, fallbackKey = "errors.operationFailed") {
   const raw = rawErrorText(error).toLowerCase();
+  if (raw.startsWith("audio_default:") || raw.includes("audio default change timed out")) {
+    return t("toolkit.audio.switchUnconfirmed");
+  }
+  if (raw.includes("usb:busy")) return t("toolkit.usb.operationBusy");
+  if (uncertainUsbScope.test(raw)) return t("toolkit.usb.scopeUnknown");
+  if (/usb_format:preflight_failed:(hidden_or_shadow_copy|conflicting_partition_types|not_basic_data_partition|not_data_mbr_partition)/.test(raw)) {
+    return t("toolkit.usb.partitionBlocked");
+  }
+  if (/usb_(format|eject):outcome_unknown|usb_format:verification_/.test(raw)) return t("toolkit.usb.outcomeUnknown");
+  if (raw.includes("usb_format:volume_not_found:unreadable")) return t("toolkit.usb.access.unavailableHint");
+  if (/usb_(open|eject|processes):target_changed|usb_format:volume_not_found/.test(raw)) return t("toolkit.usb.formatVolumeMissing");
+  if (/usb_close:(target_changed|process_query_empty|not_related_to_volume)/.test(raw)) return t("toolkit.usb.usageCheckFailed");
   if (raw.includes("service_repair_busy")) return t("errors.serviceRepairBusy");
   if (
     raw.includes("admin_required") ||
+    raw.includes("usb_format:access_denied") ||
     raw.includes("permissiondenied") ||
     raw.includes("access is denied") ||
     raw.includes("access denied") ||
@@ -193,14 +208,16 @@ function showRepairOutcome(showToast, result, remainingIssue) {
   showToast(t(key), failed);
 }
 
-function renderVpnBlock(vpn) {
+function renderVpnBlock(vpn, incomplete = false) {
   const active = Boolean(vpn?.active);
-  const statusText = vpn?.tunnel_active
+  const hasCandidates = Boolean(vpn?.adapters?.length);
+  const uncertainTunnel = incomplete || (hasCandidates && !vpn.connections?.length);
+  const statusText = vpn?.connections?.length
     ? t("toolkit.network.vpnActive")
     : vpn?.proxy?.active
       ? t("toolkit.network.proxyActive")
-      : t(vpn ? "toolkit.network.vpnInactive" : "toolkit.unknown");
-  const badge = vpn ? "ok" : "warn";
+      : t(vpn && !uncertainTunnel ? "toolkit.network.vpnInactive" : "toolkit.unknown");
+  const badge = vpn && !uncertainTunnel ? "ok" : "warn";
   const connItems = (vpn?.connections ?? []).map(
     (c) => `${c.name}${c.server ? ` → ${c.server}` : ""}`,
   );
@@ -221,7 +238,7 @@ function renderVpnBlock(vpn) {
       ? `<div class="result-row"><span class="result-label">${escapeHtml(t("toolkit.network.proxyProvider"))}</span><span class="result-value"><ul class="result-list">${proxyProviders.map((item) => `<li>${item}</li>`).join("")}</ul></span></div>`
       : `<div class="result-row"><span class="result-label">${escapeHtml(t("toolkit.network.proxyProvider"))}</span><span class="result-value result-muted">${escapeHtml(t("toolkit.network.proxyProviderUnknown"))}</span></div>`
     : "";
-  const hint = active
+  const hint = active || hasCandidates
     ? `<p class="result-muted">${escapeHtml(t("toolkit.network.vpnActiveHint"))}</p>`
     : "";
   return `
@@ -315,7 +332,7 @@ function networkDiagnosisKeys(report) {
     reasons.push("toolkit.network.diagnosis.serviceIssue");
   }
   if (report.network_connected == null || report.internet_reachable == null
-    || report.adapter_error || report.service_error || report.vpn_error || !report.vpn) {
+    || !report.services || report.adapter_error || report.service_error || report.vpn_error || !report.vpn) {
     reasons.push("toolkit.network.diagnosis.statusUnknown");
   }
   return reasons.length ? reasons : ["toolkit.network.diagnosis.snapshotHealthy"];
@@ -337,7 +354,7 @@ function renderNetworkAdapters(report) {
     const status = statuses.has(adapter.oper_status) ? adapter.oper_status : "unknown";
     const row = (key, values, advanced = false) => `<div class="result-row${advanced ? " advanced-only" : ""}"><span class="result-label">${escapeHtml(t(`toolkit.network.evidence.${key}`))}</span><span class="result-value">${escapeHtml(values?.length ? values.join(" · ") : t("toolkit.network.evidence.noneReported"))}</span></div>`;
     const gateways = (adapter.gateways ?? []).map((gateway) => {
-      const check = (report.gateway_checks ?? []).find((item) => item.gateway === gateway);
+      const check = adapter.id && (report.gateway_checks ?? []).find((item) => item.adapter_id === adapter.id && item.gateway === gateway);
       const state = check?.reachable === true ? "icmpReply" : check?.reachable === false ? "icmpNoReply" : "icmpUnknown";
       return `${gateway} · ${t(`toolkit.network.evidence.${state}`)}`;
     });
@@ -361,7 +378,7 @@ function renderNetworkAdapters(report) {
 
 export function renderNetworkReport(report) {
   const el = $("network-result");
-  const healthy = !report.service_error && !(report.services?.issues?.length);
+  const healthy = Boolean(report.services && !report.service_error && !report.services.issues?.length);
   const connected = report.network_connected;
   const internet = report.internet_reachable;
 
@@ -376,7 +393,7 @@ export function renderNetworkReport(report) {
   } else if (internet === false) {
     state = "warn";
     guide = renderGuidance("warn", "toolkit.network.guide.noInternetTitle", "toolkit.network.guide.noInternetSummary", ["toolkit.network.guide.noInternetStep1", "toolkit.network.guide.noInternetStep2", "toolkit.network.guide.noInternetStep3"]);
-  } else if (connected == null || internet == null || report.adapter_error || report.service_error || report.vpn_error || !report.vpn) {
+  } else if (connected == null || internet == null || !report.services || report.adapter_error || report.service_error || report.vpn_error || !report.vpn) {
     state = "warn";
     guide = renderGuidance("warn", "toolkit.network.guide.connectivityUnknownTitle", "toolkit.network.guide.connectivityUnknownSummary", ["toolkit.network.guide.connectivityUnknownStep1"]);
   } else if (!healthy) {
@@ -403,7 +420,7 @@ export function renderNetworkReport(report) {
     <div class="result-row advanced-only"><span class="result-label">${escapeHtml(t("toolkit.network.adaptersPresent"))}</span><span class="result-value">${escapeHtml(String(networkAdapterCount(report) ?? t("toolkit.unknown")))}</span></div>
     ${renderNetworkAdapters(report)}
     ${report.adapter_error ? renderOperationError(report.adapter_error, "network_adapters", "toolkit.network.evidence.adaptersFailed") : ""}
-    ${renderVpnBlock(report.vpn)}
+    ${renderVpnBlock(report.vpn, Boolean(report.vpn_error))}
     ${report.vpn_error ? renderOperationError(report.vpn_error, "network_vpn", "toolkit.network.evidence.vpnFailed") : ""}
     ${report.service_error ? renderOperationError(report.service_error, "network_services", "toolkit.network.evidence.servicesFailed") : ""}
     ${renderServicesBlock(report.services, "toolkit.network.servicesTitle", Boolean(report.service_error))}
@@ -593,7 +610,7 @@ function uniqueAudioDevices(devices) {
 function groupByCategory(devices, order) {
   const grouped = new Map();
   for (const d of uniqueAudioDevices(devices)) {
-    const cat = d.category || "other";
+    const cat = order.includes(d.category) ? d.category : "other";
     if (!grouped.has(cat)) grouped.set(cat, []);
     grouped.get(cat).push(d);
   }
@@ -602,18 +619,61 @@ function groupByCategory(devices, order) {
     .map((cat) => ({ category: cat, devices: grouped.get(cat) }));
 }
 
-function renderAudioDeviceRow(d) {
-  const defaultMark = d.is_default
-    ? `<span class="result-badge result-badge-ok">${escapeHtml(t("toolkit.audio.default"))}</span>`
+function audioLevel(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 100 ? value : null;
+}
+
+function audioStep(step) {
+  return Number.isInteger(step?.count) && step.count > 1 && step.count <= 0xffffffff
+    && Number.isInteger(step.index) && step.index >= 0 && step.index < step.count ? step : null;
+}
+
+function renderVolumeTrack(device, percent) {
+  const step = !device.registry_only && audioStep(device.volume_step);
+  if (percent === null && !step) return `<span class="result-muted">${escapeHtml(t("toolkit.audio.volumeUnavailable"))}</span>`;
+  const deviceId = escapeHtml(device.id);
+  const volume = escapeHtml(t("toolkit.audio.volume"));
+  const button = (up) => {
+    if (!step) return "";
+    const label = escapeHtml(t(up ? "toolkit.audio.raiseStep" : "toolkit.audio.lowerStep"));
+    const boundary = up ? step.index === step.count - 1 : step.index === 0;
+    return `<button type="button" class="btn btn-default btn-sm btn-audio-step" data-direction="${up ? "up" : "down"}" title="${label}" aria-label="${label}"${boundary ? " disabled" : ""}>${up ? "+" : "−"}</button>`;
+  };
+  return `<span class="audio-control-label">${volume}</span>
+    <div class="audio-level-track" data-id="${deviceId}" data-kind="${escapeHtml(device.kind)}"${step ? ` data-index="${step.index}" data-count="${step.count}"` : ""}>
+      ${button(false)}
+      ${percent === null
+        ? `<output class="audio-step-value" dir="ltr">${step.index} / ${step.count - 1}</output>`
+        : `<input class="audio-volume-slider" type="range" min="0" max="100" step="1" value="${percent}" data-id="${deviceId}" aria-label="${volume}" />`}
+      ${button(true)}
+      ${percent === null ? "" : `<span class="audio-level-reading" aria-live="polite">
+        <output class="audio-volume-value">${percent}%</output>
+        ${step && step.count > 101 ? `<small class="audio-step-value" dir="ltr">${step.index} / ${step.count - 1}</small>` : ""}
+      </span>`}
+    </div>`;
+}
+
+function renderAudioDeviceRow(d, oneClick) {
+  const confirmedDefault = d.is_default && d.multimedia_default && !d.registry_only;
+  const label = confirmedDefault ? "toolkit.audio.default"
+    : d.is_default ? "toolkit.audio.consoleDefault" : "toolkit.audio.mediaDefault";
+  const defaultMark = !d.registry_only && (d.is_default || d.multimedia_default)
+    ? `<span class="result-badge result-badge-${confirmedDefault ? "ok" : "warn"}">${escapeHtml(t(label))}</span>`
+    : d.registry_only || d.mapper_hint
+      ? `<span class="result-badge result-badge-warn">${escapeHtml(t("toolkit.unknown"))}</span>`
+      : "";
+  const mapperHint = d.mapper_hint
+    ? `<span class="advanced-only advanced-inline"> · Windows Sound Mapper · ${escapeHtml(t("toolkit.audio.default"))} (${escapeHtml(t("toolkit.unknown"))})</span>`
     : "";
   const isPlayback = (d.kind || "playback") === "playback";
-  const mode = d.mode || "shared";
+  const mode = !d.registry_only && ["shared", "exclusive", "exclusive_priority"].includes(d.mode) ? d.mode : "unknown";
   const allowsExclusive = mode === "exclusive" || mode === "exclusive_priority";
   const prioritizesExclusive = mode === "exclusive_priority";
-  const volume = d.volume_percent != null && Number.isFinite(Number(d.volume_percent))
-    ? Math.min(100, Math.max(0, Number(d.volume_percent))) : null;
-  const muted = typeof d.is_muted === "boolean" ? d.is_muted : null;
-  const modeControl = isPlayback
+  const volume = d.registry_only ? null : audioLevel(d.volume_percent);
+  const muted = !d.registry_only && typeof d.is_muted === "boolean" ? d.is_muted : null;
+  const modeControl = isPlayback && mode === "unknown"
+    ? `<p class="result-muted">${escapeHtml(t("toolkit.audio.allowExclusive"))} · ${escapeHtml(t("toolkit.unknown"))}</p>`
+    : isPlayback
     ? `<details class="audio-advanced">
         <summary>${escapeHtml(t("toolkit.audio.advanced"))}</summary>
         <div class="audio-mode-options">
@@ -629,12 +689,8 @@ function renderAudioDeviceRow(d) {
         </div>
       </details>`
     : "";
-  const volumeControl = volume === null
-    ? `<span class="result-muted">${escapeHtml(t("toolkit.audio.volumeUnavailable"))}</span>`
-    : `<div class="audio-volume-control">
-        <span class="audio-control-label">${escapeHtml(t("toolkit.audio.volume"))}</span>
-        <input class="audio-volume-slider" type="range" min="0" max="100" step="1" value="${volume}" data-id="${escapeHtml(d.id)}" aria-label="${escapeHtml(t("toolkit.audio.volume"))}" />
-        <output class="audio-volume-value">${volume}%</output>
+  const volumeControl = `<div class="audio-volume-control">
+    ${renderVolumeTrack(d, volume)}
         ${muted === null
           ? `<span class="result-muted">${escapeHtml(t("toolkit.audio.muteUnavailable"))}</span>`
           : `<button type="button" class="btn btn-default btn-sm btn-audio-mute${muted ? " is-active" : ""}" data-id="${escapeHtml(d.id)}" data-muted="${muted}" aria-pressed="${muted}">${escapeHtml(t(muted ? "toolkit.audio.unmute" : "toolkit.audio.mute"))}</button>`}
@@ -643,9 +699,9 @@ function renderAudioDeviceRow(d) {
     <li class="device-row audio-device-row" data-device-id="${escapeHtml(d.id)}">
       <div class="audio-device-heading">
         <div class="audio-device-info">
-          <div class="device-name">${escapeHtml(d.name)} ${defaultMark}</div>
+          <div class="device-name">${escapeHtml(d.name)} ${defaultMark}${mapperHint}</div>
         </div>
-        <button type="button" class="btn btn-default btn-sm btn-audio-default" data-id="${escapeHtml(d.id)}" data-kind="${escapeHtml(d.kind || "playback")}"${d.is_default ? " disabled" : ""}>${escapeHtml(t("toolkit.audio.setDefault"))}</button>
+        ${oneClick ? `<button type="button" class="btn btn-default btn-sm btn-audio-default" data-id="${escapeHtml(d.id)}" data-kind="${escapeHtml(d.kind || "playback")}"${confirmedDefault || d.registry_only ? " disabled" : ""}>${escapeHtml(t("toolkit.audio.setDefault"))}</button>` : ""}
       </div>
       <div class="result-muted mono advanced-only">Endpoint ID: ${escapeHtml(d.id)}</div>
       ${volumeControl}
@@ -653,7 +709,7 @@ function renderAudioDeviceRow(d) {
     </li>`;
 }
 
-function renderAudioCategoryGroups(groups, emptyKey) {
+function renderAudioCategoryGroups(groups, emptyKey, oneClick) {
   if (!groups.length) {
     return `<p class="result-muted audio-empty">${escapeHtml(t(emptyKey))}</p>`;
   }
@@ -662,15 +718,167 @@ function renderAudioCategoryGroups(groups, emptyKey) {
       (g) => `
     <div class="audio-category-group">
       <div class="audio-category-title">${escapeHtml(t(`toolkit.audio.category.${g.category}`))}</div>
-      <ul class="device-list audio-category-list">${g.devices.map(renderAudioDeviceRow).join("")}</ul>
+      <ul class="device-list audio-category-list">${g.devices.map((device) => renderAudioDeviceRow(device, oneClick)).join("")}</ul>
     </div>`,
     )
     .join("");
 }
 
+function audioIssue(report) {
+  if (report.registry_fallback || !report.services || report.service_error || report.role_errors?.length) return "overview.checkFailed";
+  if (!report.playback?.length && !report.capture?.length) return "overview.health.audioMissing";
+  if (report.services.issues?.length) return "overview.health.audioIssue";
+  if (!["Audiosrv", "AudioEndpointBuilder"].every((name) =>
+    report.services.services?.some((svc) => svc.name === name && svc.state === "Running" && svc.start_mode && svc.start_mode !== "Disabled")
+  )) return "overview.checkFailed";
+  if (!report.playback?.length) return "toolkit.audio.repair.finding.no_playback";
+  const output = report.playback.find((device) => device.is_default);
+  if (!output) return "toolkit.audio.repair.finding.no_default_playback";
+  if (!output.multimedia_default) {
+    return report.playback.some((device) => device.multimedia_default)
+      ? "toolkit.audio.roleMismatch" : "overview.checkFailed";
+  }
+  const input = report.capture?.find((device) => device.is_default);
+  if (report.capture?.length && !input?.multimedia_default) {
+    return input && report.capture.some((device) => device.multimedia_default)
+      ? "toolkit.audio.roleMismatch" : "overview.checkFailed";
+  }
+  if (output.registry_only) return "overview.checkFailed";
+  if (output.is_muted === true) return "toolkit.audio.repair.finding.muted";
+  if (output.volume_percent === 0) return "toolkit.audio.repair.finding.zero_volume";
+  if (typeof output.is_muted !== "boolean" || audioLevel(output.volume_percent) === null) return "toolkit.audio.repair.finding.volume_unknown";
+  return null;
+}
+
+let audioRequestId = 0;
+const pendingLevels = new WeakMap();
+
+function displayedStep(track) {
+  return audioStep({ index: Number(track?.dataset?.index), count: Number(track?.dataset?.count) });
+}
+
+function updateStepButtons(track, step, busy = false) {
+  if (!track?.querySelectorAll) return;
+  if (step) {
+    track.dataset.index = String(step.index);
+    track.dataset.count = String(step.count);
+    const value = track.querySelector(".audio-step-value");
+    if (value) value.textContent = `${step.index} / ${step.count - 1}`;
+  } else {
+    delete track.dataset.index;
+    delete track.dataset.count;
+    track.querySelector(".audio-step-value")?.remove();
+  }
+  for (const button of track.querySelectorAll(".btn-audio-step")) {
+    button.disabled = busy || !step || (button.dataset.direction === "up" ? step.index === step.count - 1 : step.index === 0);
+  }
+}
+
+function displayVolume(slider, percent) {
+  slider.value = String(percent);
+  const output = slider.parentElement?.querySelector(".audio-volume-value");
+  if (output) output.textContent = `${percent}%`;
+}
+
+async function stepAudioVolume(button, showToast) {
+  const track = button.closest(".audio-level-track");
+  const displayed = displayedStep(track);
+  if (!displayed || !button.isConnected || button.disabled || !track.dataset.id) return;
+  const { id: deviceId, kind } = track.dataset;
+  if (!["up", "down"].includes(button.dataset.direction)) return;
+  const increase = button.dataset.direction === "up";
+  const next = displayed.index + (increase ? 1 : -1);
+  if (next < 0 || next >= displayed.count) return;
+  const slider = track.querySelector(".audio-volume-slider");
+  if (slider?.disabled || pendingLevels.has(slider)) return;
+  if (slider) slider.disabled = true;
+  updateStepButtons(track, displayed, true);
+  const current = () => button.isConnected && track.dataset.id === deviceId && track.dataset.kind === kind;
+  try {
+    const result = await invoke("step_audio_volume", { deviceId, kind, displayed, increase });
+    if (!current()) return;
+    const step = audioStep(result?.step);
+    if (result?.confirmed !== true || step?.index !== next || step.count !== displayed.count) {
+      throw new Error("audio_step:unconfirmed");
+    }
+    if (Boolean(slider) !== (audioLevel(result.percent) !== null)) {
+      await refreshAudioDefaults(false);
+      return;
+    }
+    if (slider) displayVolume(slider, result.percent);
+    updateStepButtons(track, step);
+  } catch (err) {
+    notifyOperationError(showToast, err, "step_audio_volume");
+    if (current()) await refreshAudioDefaults(false);
+  } finally {
+    if (current()) {
+      if (slider) slider.disabled = false;
+      updateStepButtons(track, displayedStep(track));
+    }
+  }
+}
+
+// A hardware write can take several reads to settle. Keep the last explicit
+// change while it is pending, without queueing intermediate slider positions.
+async function commitAudioLevel(slider, showToast) {
+  const deviceId = slider.dataset.id;
+  const requested = audioLevel(Number(slider.value));
+  if (!deviceId || slider.disabled || !slider.isConnected || requested === null) return;
+  const pending = pendingLevels.get(slider);
+  if (pending) {
+    if (pending.deviceId === deviceId) pending.next = requested;
+    return;
+  }
+  const state = { deviceId, next: requested };
+  pendingLevels.set(slider, state);
+  const track = slider.parentElement;
+  updateStepButtons(track, displayedStep(track), true);
+  const current = () => slider.isConnected && slider.dataset.id === deviceId;
+  try {
+    while (current() && state.next !== null) {
+      const percent = state.next;
+      state.next = null;
+      const result = await invoke("set_audio_volume", { deviceId, percent });
+      if (!current()) return;
+      const actual = audioLevel(result?.percent);
+      if (actual === null || typeof result.confirmed !== "boolean") throw new Error("audio_volume:verification_unavailable");
+      updateStepButtons(track, audioStep(result.step), true);
+      if (state.next === percent || state.next === actual) state.next = null;
+      if (state.next === null && Number(slider.value) === percent) {
+        displayVolume(slider, actual);
+        if (!result.confirmed) showToast(t("toolkit.audio.volumeObserved", { requested: percent, actual }), true);
+      }
+    }
+  } catch (err) {
+    notifyOperationError(showToast, err, "set_audio_volume");
+    if (current()) await refreshAudioDefaults(false);
+  } finally {
+    pendingLevels.delete(slider);
+    if (current()) updateStepButtons(track, displayedStep(track));
+  }
+}
+
+async function refreshAudioDefaults(showProgress) {
+  const requestId = ++audioRequestId;
+  const panel = $("audio-result");
+  if (showProgress) {
+    setPanel(panel, "loading", `<p class="result-empty">${escapeHtml(t("toolkit.loading"))}</p>`);
+  }
+  try {
+    const report = await invoke("diagnose_audio");
+    if (requestId === audioRequestId) renderAudioReport(report);
+  } catch (err) {
+    if (requestId === audioRequestId) {
+      setPanel(panel, "warn", renderOperationError(err, "diagnose_audio"));
+    }
+  }
+}
+
 export function renderAudioReport(report) {
+  ++audioRequestId;
+  const oneClick = report.one_click_available === true;
   const el = $("audio-result");
-  const healthy = !(report.services?.issues?.length);
+  const healthy = Boolean(report.services && !report.services.issues?.length);
   const playbackGroups = groupByCategory(report.playback ?? report.devices?.filter((d) => d.kind !== "capture"), PLAYBACK_CATEGORY_ORDER);
   const captureGroups = groupByCategory(report.capture ?? report.devices?.filter((d) => d.kind === "capture"), CAPTURE_CATEGORY_ORDER);
   const deviceCount = (report.playback?.length ?? 0) + (report.capture?.length ?? 0);
@@ -678,9 +886,19 @@ export function renderAudioReport(report) {
   let guide = healthy
     ? renderGuidance("ok", "toolkit.audio.guide.okTitle", "toolkit.audio.guide.okSummary")
     : renderGuidance("warn", "toolkit.audio.guide.serviceTitle", "toolkit.audio.guide.serviceSummary", ["toolkit.audio.guide.serviceStep1", "toolkit.audio.guide.serviceStep2"]);
-  if (deviceCount === 0) {
+  const issue = audioIssue(report);
+  if (report.registry_fallback || !report.services || report.service_error || report.role_errors?.length) {
+    state = "warn";
+    guide = renderGuidance("warn", "toolkit.unknown", "errors.detectionFailed");
+    if (report.registry_fallback) {
+      guide += `<p class="result-muted mono advanced-only">Windows Registry · MMDevices</p>`;
+    }
+  } else if (deviceCount === 0) {
     state = "crit";
     guide = renderGuidance("crit", "toolkit.audio.guide.noDeviceTitle", "toolkit.audio.guide.noDeviceSummary", ["toolkit.audio.guide.noDeviceStep1", "toolkit.audio.guide.noDeviceStep2", "toolkit.audio.guide.noDeviceStep3"]);
+  } else if (healthy && issue) {
+    state = "warn";
+    guide = renderGuidance("warn", "overview.healthOverall.warn", issue);
   }
 
   setPanel(
@@ -694,14 +912,16 @@ export function renderAudioReport(report) {
     <div class="audio-io-grid">
       <section class="audio-io-section">
         <div class="audio-io-heading"><span>${escapeHtml(t("toolkit.audio.outputTitle"))}</span><span class="audio-device-count">${report.playback?.length ?? 0}</span></div>
-        ${renderAudioCategoryGroups(playbackGroups, "toolkit.audio.noOutputDevices")}
+        ${renderAudioCategoryGroups(playbackGroups, "toolkit.audio.noOutputDevices", oneClick)}
       </section>
       <section class="audio-io-section">
         <div class="audio-io-heading"><span>${escapeHtml(t("toolkit.audio.inputTitle"))}</span><span class="audio-device-count">${report.capture?.length ?? 0}</span></div>
-        ${renderAudioCategoryGroups(captureGroups, "toolkit.audio.noInputDevices")}
+        ${renderAudioCategoryGroups(captureGroups, "toolkit.audio.noInputDevices", oneClick)}
       </section>
     </div>
-    <div class="audio-services">${renderServicesBlock(report.services, "toolkit.audio.servicesTitle")}</div>
+    ${report.service_error ? renderOperationError(report.service_error, "audio_services") : ""}
+    ${report.role_errors?.length ? renderOperationError(report.role_errors.join(" · "), "audio_defaults") : ""}
+    <div class="audio-services">${renderServicesBlock(report.services, "toolkit.audio.servicesTitle", Boolean(report.service_error))}</div>
   `,
   );
 }
@@ -761,10 +981,14 @@ function renderAudioRepairResult(result) {
     const labelId = serviceLabels[name];
     return labelId ? formatServiceLabel(labelId) : t("toolkit.audio.repair.audioService");
   });
-  const findingIds = new Set(["service_issue", "no_playback", "no_default_playback", "muted", "zero_volume", "volume_unknown"]);
+  const findingIds = new Set(["service_issue", "no_playback", "no_default_playback", "muted", "zero_volume", "volume_unknown", "role_mismatch", "role_unknown"]);
   const findings = (result.findings ?? [])
     .filter((finding) => findingIds.has(finding))
-    .map((finding) => t(`toolkit.audio.repair.finding.${finding}`));
+    .map((finding) => {
+      if (finding === "role_mismatch") return t("toolkit.audio.roleMismatch");
+      if (finding === "role_unknown") return t("errors.detectionFailed");
+      return t(`toolkit.audio.repair.finding.${finding}`);
+    });
   return `<section class="audio-repair-result" aria-live="polite">
     <h3 class="repair-verdict ${warning ? "warn" : "ok"}">${escapeHtml(t(`toolkit.audio.repair.outcome.${outcome}`))}</h3>
     <p>${escapeHtml(t(`toolkit.audio.repair.summary.${outcome}`))}</p>
@@ -804,8 +1028,14 @@ function renderUsbFormatButton(volume) {
   return `<button type="button" class="btn btn-danger-quiet btn-sm btn-usb-format" data-letter="${escapeHtml(letter)}" data-label="${escapeHtml(volume.label || "")}" data-filesystem="${escapeHtml(volume.filesystem || "")}" data-size="${escapeHtml(volume.size_gb?.toFixed(1) || "0.0")}">${escapeHtml(t("toolkit.usb.format", { letter }))}</button>`;
 }
 
+function usbAccessLabel(state) {
+  const key = `toolkit.usb.access.${state}`;
+  const label = t(key);
+  return label === key ? t("toolkit.usb.access.unknown") : label;
+}
+
 function usbVolumeDetail(volume) {
-  if (volume.access_state !== "ready") return t(`toolkit.usb.access.${volume.access_state}`);
+  if (volume.access_state !== "ready") return usbAccessLabel(volume.access_state);
   const total = Math.max(0, Number(volume.size_gb) || 0);
   const free = Math.min(total, Math.max(0, Number(volume.free_gb) || 0));
   const used = Math.max(0, total - free);
@@ -819,6 +1049,25 @@ function usbVolumeDetail(volume) {
   });
 }
 
+function renderUnlockActions(volumes) {
+  return volumes.filter((volume) => volume.access_state === "locked").map((volume) => {
+    const letter = volume.letter.replace(":", "").toUpperCase();
+    return `<button type="button" class="btn btn-accent btn-sm btn-usb-unlock" data-letter="${escapeHtml(letter)}">${escapeHtml(letter)}: · ${escapeHtml(t("toolkit.usb.unlock"))}</button>`;
+  }).join("");
+}
+
+function renderUsageActions(volumes) {
+  const ready = volumes.filter((v) => v.access_state === "ready");
+  return ready.map((volume) => {
+    const letter = escapeHtml(volume.letter.replace(":", "").toUpperCase());
+    return `<button type="button" class="btn btn-default btn-sm btn-usb-scan-lock" data-letter="${letter}">${ready.length > 1 ? letter + ": · " : ""}${escapeHtml(t("toolkit.usb.scanLock"))}</button>`;
+  }).join("");
+}
+
+function renderUsageLists(letters) {
+  return [...new Set(letters)].map((letter) => `<ul class="lock-list usb-lock-list" id="usb-locks-${escapeHtml(letter)}"></ul>`).join("");
+}
+
 function renderCardReaderSlots(device, drivesByLetter) {
   return (device.slots ?? []).map((slot, index) => {
     const letters = (slot.volume_letters ?? []).map((letter) => letter.replace(":", "").toUpperCase());
@@ -827,7 +1076,7 @@ function renderCardReaderSlots(device, drivesByLetter) {
       .filter(Boolean)
       .map((volume) => normalizeUsbVolume(device, volume));
     const readyVolume = volumes.find((volume) => volume.access_state === "ready");
-    const blockedVolume = volumes.find((volume) => ["locked", "unavailable"].includes(volume.access_state));
+    const blockedVolume = volumes.find((v) => v.access_state === "locked") ?? volumes.find((v) => v.access_state === "unavailable");
     const state = slot.access_state === "no_media"
       ? "no_media"
       : blockedVolume?.access_state || (readyVolume ? "mounted" : slot.access_state || "unknown");
@@ -839,28 +1088,105 @@ function renderCardReaderSlots(device, drivesByLetter) {
         : t(`toolkit.usb.access.${state}Hint`) !== `toolkit.usb.access.${state}Hint`
           ? t(`toolkit.usb.access.${state}Hint`)
           : t("toolkit.usb.cardReader.slotIssueDetail");
-    let actions = "";
+    let actions = renderUnlockActions(volumes);
     if (readyVolume) {
       const readyLetter = readyVolume.letter.replace(":", "").toUpperCase();
-      actions = `<button type="button" class="btn btn-default btn-sm btn-usb-scan-lock" data-letter="${escapeHtml(readyLetter)}">${escapeHtml(t("toolkit.usb.scanLock"))}</button>
-        ${renderUsbFormatButton(readyVolume)}
+      actions += `${renderUsageActions(volumes)}
+        ${volumes.filter((v) => v.access_state === "ready").map(renderUsbFormatButton).join("")}
         <button type="button" class="btn btn-default btn-sm btn-usb-eject" data-letter="${escapeHtml(readyLetter)}">${escapeHtml(t("toolkit.usb.eject"))}</button>`;
-    } else if (state === "locked" && letter) {
-      actions = `<button type="button" class="btn btn-accent btn-sm btn-usb-unlock" data-letter="${escapeHtml(letter)}">${escapeHtml(t("toolkit.usb.unlock"))}</button>`;
     }
     return `<div class="card-reader-slot card-reader-slot-${state === "no_media" ? "empty" : blockedVolume ? "warn" : "ready"}">
       <div class="card-reader-slot-main">
-        <div class="card-reader-slot-title">${escapeHtml(t("toolkit.usb.cardReader.slot", { n: index + 1 }))} <span class="result-badge result-badge-${state === "no_media" || readyVolume ? "ok" : "warn"}">${escapeHtml(state === "no_media" ? t("toolkit.usb.cardReader.emptySlot") : t(`toolkit.usb.access.${state}`))}</span></div>
+        <div class="card-reader-slot-title">${escapeHtml(t("toolkit.usb.cardReader.slot", { n: index + 1 }))} <span class="result-badge result-badge-${state === "no_media" || state === "mounted" && readyVolume ? "ok" : "warn"}">${escapeHtml(state === "no_media" ? t("toolkit.usb.cardReader.emptySlot") : t(`toolkit.usb.access.${state}`))}</span></div>
         <div class="result-muted usb-volume-summary">${escapeHtml(detail)}</div>
         <div class="result-muted mono advanced-only">${escapeHtml(slot.instance_id || "")}${slot.disk_number != null ? ` · Disk ${escapeHtml(slot.disk_number)}` : ""}</div>
       </div>
       <div class="card-reader-slot-actions">${actions}</div>
-      ${letter ? `<ul class="lock-list usb-lock-list" id="usb-locks-${escapeHtml(letter)}"></ul>` : ""}
+      ${renderUsageLists(letters)}
     </div>`;
   }).join("");
 }
 
-export function renderUsbReport(report) {
+let usbRequestId = 0;
+const usbTargets = new WeakMap();
+const usbFormatTargets = new WeakMap();
+
+async function ejectUsbVolume(letter, expectedVolumeId) {
+  const result = await invoke("usb_eject", { driveLetter: `${letter}:`, expectedVolumeId });
+  const ids = result?.ejected_volume_ids;
+  if (!result?.status || (result.status === "ejected" && (result.data_removed
+      || !Array.isArray(ids) || ids.some((id) => typeof id !== "string" || !id)
+      || !ids.some((id) => id.toLowerCase() === expectedVolumeId.toLowerCase())))) {
+    throw new Error("usb_eject:outcome_unknown");
+  }
+  return result;
+}
+
+export function applyUsbProgress({ request_id, report, error }) {
+  if (request_id !== usbRequestId) return;
+  // A cached deep result can arrive even before the initial IPC response.
+  ++usbRequestId;
+  if (report) return renderUsbReport(report);
+  const panel = $("usb-result");
+  const hint = panel.querySelector("[data-usb-completion]");
+  const html = renderOperationError(error, "diagnose_usb_background");
+  if (hint) {
+    panel.className = "result-panel result-warn";
+    hint.innerHTML = html;
+  } else {
+    setPanel(panel, "warn", html);
+  }
+}
+
+async function refreshUsbAfterAction(showToast) {
+  const requestId = ++usbRequestId;
+  try {
+    const report = await invoke("diagnose_usb");
+    if (requestId !== usbRequestId) return null;
+    renderUsbReport(report);
+    return report;
+  } catch (error) {
+    if (requestId === usbRequestId) {
+      setPanel($("usb-result"), "warn", renderOperationError(error, "diagnose_usb"));
+      notifyOperationError(showToast, error, "diagnose_usb", "errors.detectionFailed");
+    }
+    return null;
+  }
+}
+
+function cardReaderIssue(report) {
+  return (report.devices ?? []).some((device) => device.device_kind === "card_reader"
+    && (device.slots ?? []).some((slot) => !["mounted", "no_media"].includes(slot.access_state)));
+}
+
+function usbIssue(report) {
+  const devices = report.devices ?? [];
+  const drives = report.drives ?? [];
+  if (report.complete === false) return "overview.checkFailed";
+  if (devices.some((device) => device.slots?.some((slot) => slot.storage_warning))) return "toolkit.usb.storageWarning";
+  if (devices.some((device) => device.problem_code != null && device.problem_code !== 0)) return "toolkit.usb.guide.driverTitle";
+  if (report.topology_error || devices.some((device) => device.problem_code == null)) return "overview.checkFailed";
+  if (report.service_error || !report.services) return "overview.checkFailed";
+  if (devices.some((device) => device.device_kind === "card_reader" && !device.slots?.length)) return "overview.checkFailed";
+  const volumes = drives.map((drive) => {
+    const device = devices.find((item) => item.volume_letters?.some((letter) =>
+      letter.replace(":", "").toUpperCase() === drive.letter.replace(":", "").toUpperCase()));
+    return device ? normalizeUsbVolume(device, drive) : drive;
+  });
+  if ([...volumes, ...devices].some((item) => item.access_state === "locked")) return "toolkit.usb.guide.lockedTitle";
+  if (cardReaderIssue(report)) return "toolkit.usb.guide.cardIssueTitle";
+  if (report.bitlocker_error) return "toolkit.usb.bitlockerUnknown";
+  const readable = new Set(volumes.filter((volume) => volume.access_state === "ready")
+    .map((volume) => volume.letter.replace(":", "").toUpperCase()));
+  if (devices.some((device) => device.device_kind !== "card_reader"
+        && !device.volume_letters?.some((letter) => readable.has(letter.replace(":", "").toUpperCase())))
+      || volumes.some((volume) => !["ready", "no_media"].includes(volume.access_state))
+      || devices.some((device) => device.access_state === "unavailable")) return "toolkit.usb.guide.noVolumeTitle";
+  if (report.services.issues?.length) return "toolkit.services.issues";
+  return null;
+}
+
+function renderUsbReport(report) {
   const el = $("usb-result");
   const completionHint = report.complete === false
     ? `<div data-usb-completion><p class="result-muted">${escapeHtml(t("toolkit.loading"))}</p></div>`
@@ -880,14 +1206,15 @@ export function renderUsbReport(report) {
     const letter = drive.letter.replace(":", "").toUpperCase();
     if (!claimedLetters.has(letter)) {
       groups.push({
-        device: { name: drive.label, access_state: drive.access_state || "ready", device_kind: "unknown", volume_letters: [drive.letter] },
+        device: { name: drive.label, access_state: drive.access_state || "unknown", device_kind: "unknown", volume_letters: [drive.letter] },
         letters: [letter],
         volumes: [drive],
       });
     }
   }
   const groupRows = groups.map(({ device, letters, volumes }) => {
-    const volumeState = volumes.find((volume) => ["locked", "unavailable"].includes(volume.access_state))?.access_state;
+    const volumeState = volumes.some((v) => v.access_state === "locked") ? "locked"
+      : volumes.find((v) => v.access_state === "unavailable")?.access_state;
     // A readable volume is authoritative for what the user can actually do. Some
     // enclosures also expose an offline virtual-CD LUN, which must not make the
     // accessible data disk look offline.
@@ -898,7 +1225,6 @@ export function renderUsbReport(report) {
       ? (hasReadyVolume ? "mounted" : volumeState || device.access_state || "no_media")
       : volumeState || (hasReadyVolume ? "mounted" : device.access_state) || "unknown";
     const needsAccess = ["locked", "unavailable"].includes(accessState);
-    const canPromptUnlock = accessState === "locked";
     const readyVolumes = volumes.filter((volume) => volume.access_state === "ready");
     const letter = (readyVolumes[0]?.letter || nonEmptyVolumes[0]?.letter || letters[0] || "").replace(":", "").toUpperCase();
     const slotIssues = isCardReader
@@ -912,11 +1238,13 @@ export function renderUsbReport(report) {
         ? slotIssues
           ? t("toolkit.usb.cardReader.partiallyReady", { ready: readyVolumes.length, issues: slotIssues })
           : t("toolkit.usb.cardReader.ready", { n: readyVolumes.length })
-        : nonEmptyVolumes.length || slotIssues
+        : nonEmptyVolumes.length || slotIssues || !device.slots?.length
           ? t("toolkit.usb.cardReader.needsAttention")
           : t("toolkit.usb.cardReader.empty")
-      : t(`toolkit.usb.access.${accessState}`);
-    const statusWarn = device.problem_code || (!isCardReader && needsAccess) || (isCardReader && slotIssues > 0 && !hasReadyVolume);
+      : usbAccessLabel(accessState);
+    const warnings = (device.slots ?? []).filter((slot) => slot.storage_warning);
+    const statusWarn = warnings.length > 0 || device.problem_code !== 0 || (!isCardReader && (needsAccess || !hasReadyVolume))
+      || (isCardReader && (slotIssues > 0 || !device.slots?.length));
     const volumeSummary = volumes.length
       ? volumes.map(usbVolumeDetail).join("\n")
       : t(`toolkit.usb.access.${accessState}Hint`) !== `toolkit.usb.access.${accessState}Hint`
@@ -929,55 +1257,58 @@ export function renderUsbReport(report) {
         ? `<button type="button" class="btn btn-accent btn-sm btn-usb-eject-all" data-letters="${escapeHtml(ejectLetters.join(","))}">${escapeHtml(t("toolkit.usb.cardReader.ejectAll"))}</button>`
         : ""
       : letter
-      ? `${canPromptUnlock ? `<button type="button" class="btn btn-accent btn-sm btn-usb-unlock" data-letter="${escapeHtml(letter)}">${escapeHtml(t("toolkit.usb.unlock"))}</button>` : accessState === "mounted" ? `<button type="button" class="btn btn-default btn-sm btn-usb-scan-lock" data-letter="${escapeHtml(letter)}">${escapeHtml(t("toolkit.usb.scanLock"))}</button>` : ""}
+      ? `${renderUnlockActions(volumes)}
+         ${renderUsageActions(volumes)}
          ${formatActions}
          <button type="button" class="btn btn-accent btn-sm btn-usb-eject" data-letter="${escapeHtml(letter)}">${escapeHtml(t("toolkit.usb.ejectDevice"))}</button>`
       : "";
     return `<li class="device-row toolkit-device-row usb-device-row${isCardReader ? " card-reader-device-row" : ""}" data-drive="${escapeHtml(letter)}">
       <div class="toolkit-device-info">
-        <div class="device-name">${escapeHtml(isGenericHardwareName(device.name) ? t("terms.usb") : device.name)} <span class="result-badge result-badge-${statusWarn ? "warn" : "ok"}">${escapeHtml(statusText)}</span></div>
+        <div class="device-name">${escapeHtml(isGenericHardwareName(device.name) ? t("nav.usb") : device.name)} <span class="result-badge result-badge-${statusWarn ? "warn" : "ok"}">${escapeHtml(statusText)}</span></div>
+        ${warnings.map((slot) => `<div class="result-msg warn">${escapeHtml((slot.volume_letters ?? []).join(" "))} ${escapeHtml(t("toolkit.usb.storageWarning"))}
+          <span class="advanced-only mono">${escapeHtml(slot.storage_warning)}</span></div>`).join("")}
         ${isCardReader ? `<div class="card-reader-slots">${renderCardReaderSlots(device, drivesByLetter)}</div>` : `<div class="result-muted usb-volume-summary">${escapeHtml(volumeSummary)}</div>`}
         <div class="result-muted mono advanced-only">${escapeHtml(device.instance_id || device.physical_id || "")}${device.physical_id && device.physical_id !== device.instance_id ? ` · Container ${escapeHtml(device.physical_id)}` : ""}${device.disk_numbers?.length ? ` · Disk ${escapeHtml(device.disk_numbers.join(", "))}` : ""}</div>
       </div>
       <div class="toolkit-device-actions">${actions}</div>
-      ${!isCardReader && letter ? `<ul class="lock-list usb-lock-list" id="usb-locks-${escapeHtml(letter)}"></ul>` : ""}
+      ${!isCardReader ? renderUsageLists(letters) : ""}
     </li>`;
   }).join("");
   const driveContent = groupRows
     ? `<ul class="device-list">${groupRows}</ul>`
-    : `<p class="result-msg warn">${escapeHtml(t("toolkit.usb.notDetectedByWindows"))}</p>`;
+    : report.complete === false || report.topology_error
+      ? ""
+      : `<p class="result-muted">${escapeHtml(t("toolkit.usb.noDrives"))}</p>`;
 
   const hasHardware = Boolean(report.devices?.length);
   const hasDrives = Boolean(report.drives?.length);
-  const hasDeviceError = (report.devices ?? []).some((device) => Number(device.problem_code) !== 0);
-  const hasCardReaderIssue = groups.some(({ device, volumes }) => device.device_kind === "card_reader"
-    && ((device.slots ?? []).some((slot) => !["mounted", "no_media"].includes(slot.access_state))
-      || volumes.some((volume) => !["ready", "no_media"].includes(volume.access_state))));
-  const noMediaLetters = new Set((report.devices ?? [])
-    .filter((device) => device.device_kind === "card_reader")
-    .flatMap((device) => (device.slots ?? [])
-      .filter((slot) => slot.access_state === "no_media")
-      .flatMap((slot) => slot.volume_letters ?? []))
-    .map((letter) => letter.replace(":", "").toUpperCase()));
-  const hasAccessBlocked = (report.drives ?? []).some((drive) => ["locked", "unavailable"].includes(drive.access_state)
-    && !noMediaLetters.has(drive.letter.replace(":", "").toUpperCase()))
-    || (report.devices ?? []).some((device) => ["locked", "unavailable"].includes(device.access_state));
-  let state = "ok";
+  const issue = usbIssue(report);
+  const state = report.complete === false ? "loading" : issue ? "warn" : "ok";
   let guide = renderGuidance("ok", "toolkit.usb.guide.readyTitle", "toolkit.usb.guide.readySummary");
-  if (!hasHardware && !hasDrives) {
-    guide = renderGuidance("ok", "toolkit.usb.guide.emptyTitle", "toolkit.usb.guide.emptySummary");
-  } else if (hasDeviceError) {
-    state = "warn";
+  if (report.complete === false) {
+    guide = "";
+  } else if (issue === "toolkit.usb.storageWarning") {
+    guide = "";
+  } else if (issue === "toolkit.usb.guide.driverTitle") {
     guide = renderGuidance("warn", "toolkit.usb.guide.driverTitle", "toolkit.usb.guide.driverSummary", ["toolkit.usb.guide.driverStep1", "toolkit.usb.guide.driverStep2"]);
-  } else if (hasCardReaderIssue) {
-    state = "warn";
+  } else if (issue === "toolkit.usb.guide.lockedTitle") {
+    guide = renderGuidance("warn", issue, "toolkit.usb.guide.lockedSummary", ["toolkit.usb.guide.lockedStep1", "toolkit.usb.guide.lockedStep2"]);
+  } else if (report.topology_error || report.bitlocker_error || report.service_error) {
+    guide = "";
+  } else if (issue === "toolkit.usb.guide.cardIssueTitle") {
     guide = renderGuidance("warn", "toolkit.usb.guide.cardIssueTitle", "toolkit.usb.guide.cardIssueSummary", ["toolkit.usb.guide.cardIssueStep1", "toolkit.usb.guide.cardIssueStep2", "toolkit.usb.guide.cardIssueStep3"]);
-  } else if (hasAccessBlocked) {
-    state = "warn";
-    guide = renderGuidance("warn", "toolkit.usb.guide.lockedTitle", "toolkit.usb.guide.lockedSummary", ["toolkit.usb.guide.lockedStep1", "toolkit.usb.guide.lockedStep2"]);
-  } else if (hasHardware && !hasDrives) {
-    state = "warn";
-    guide = renderGuidance("warn", "toolkit.usb.guide.noVolumeTitle", "toolkit.usb.guide.noVolumeSummary", ["toolkit.usb.guide.noVolumeStep1", "toolkit.usb.guide.noVolumeStep2", "toolkit.usb.guide.noVolumeStep3"]);
+  } else if (issue === "toolkit.usb.guide.noVolumeTitle") {
+    guide = renderGuidance("warn", issue, "toolkit.usb.guide.noVolumeSummary", ["toolkit.usb.guide.noVolumeStep1", "toolkit.usb.guide.noVolumeStep2"]);
+  } else if (issue === "toolkit.services.issues") {
+    guide = renderGuidance("warn", "toolkit.usb.servicesTitle", issue);
+  } else if (issue) {
+    guide = renderGuidance("warn", "toolkit.unknown", "errors.detectionFailed");
+  } else if (!hasHardware && !hasDrives) {
+    guide = renderGuidance("ok", "toolkit.usb.guide.emptyTitle", "toolkit.usb.guide.emptySummary");
+  } else if (hasHardware && (report.devices ?? []).every((device) => device.device_kind === "card_reader")
+      && report.devices.every((device) => device.slots?.length && device.slots.every((slot) => slot.access_state === "no_media"))
+      && !groups.some(({ volumes }) => volumes.some((volume) => volume.access_state === "ready"))) {
+    guide = renderGuidance("ok", "toolkit.usb.cardReader.empty", "toolkit.usb.guide.emptySummary");
   }
 
   setPanel(
@@ -986,13 +1317,40 @@ export function renderUsbReport(report) {
     `
     ${completionHint}
     ${guide}
-    ${renderServicesBlock(report.services, "toolkit.usb.servicesTitle")}
+    ${report.topology_error ? renderOperationError(report.topology_error, "usb_topology") : ""}
+    ${report.bitlocker_error ? renderOperationError(report.bitlocker_error, "usb_bitlocker", "errors.detectionFailed", t("toolkit.usb.bitlockerUnknown")) : ""}
+    ${report.service_error ? renderOperationError(report.service_error, "usb_services") : ""}
+    ${renderServicesBlock(report.services, "toolkit.usb.servicesTitle", Boolean(report.service_error))}
     <div class="result-section">
       <div class="result-section-title">${escapeHtml(t("toolkit.usb.drivesTitle"))}</div>
       ${driveContent}
     </div>
   `,
   );
+  // Hold the immutable identity shown to the user, even across a delayed confirmation.
+  const identities = new Map([...drivesByLetter].map(([letter, drive]) => [letter, drive.volume_id]));
+  const unlockIds = new Map([...drivesByLetter].filter(([, drive]) => drive.access_state === "locked")
+    .map(([letter, drive]) => [letter, drive.unlock_volume_id ?? drive.volume_id]));
+  for (const button of el.querySelectorAll(".btn-usb-format, .btn-usb-eject, .btn-usb-eject-all, .btn-usb-scan-lock, .btn-usb-unlock")) {
+    const unlock = button.classList.contains("btn-usb-unlock");
+    const format = button.classList.contains("btn-usb-format");
+    const targets = unlock ? unlockIds : identities;
+    const letters = (button.dataset.letters ?? button.dataset.letter).split(",");
+    const drive = drivesByLetter.get(button.dataset.letter);
+    const snapshot = drive?.format_snapshot;
+    const needsReady = format || button.classList.contains("btn-usb-scan-lock");
+    usbTargets.delete(button);
+    usbFormatTargets.delete(button);
+    if (report.complete !== true || letters.some((letter) => !targets.get(letter))
+      || (needsReady && drive?.access_state !== "ready")
+      || (format && (!Number.isInteger(snapshot?.serial) || snapshot.serial < 0 || snapshot.serial > 0xffffffff))) {
+      button.disabled = true;
+      button.title = t(report.complete === false ? "toolkit.loading" : "errors.detectionFailed");
+    } else {
+      usbTargets.set(button, targets);
+      if (format) usbFormatTargets.set(button, Object.freeze({ ...snapshot }));
+    }
+  }
 }
 
 function openUsbFormatDialog({ letter, label, filesystem, size }) {
@@ -1061,6 +1419,7 @@ function openUsbFormatDialog({ letter, label, filesystem, size }) {
     const backup = form.elements.namedItem("backup-confirmed");
     const letterConfirm = form.elements.namedItem("letter-confirm");
     const filesystemSelect = form.elements.namedItem("filesystem");
+    const labelInput = form.elements.namedItem("label");
     const dangerNotice = dialog.querySelector(".format-danger-notice");
     const letterConfirmField = dialog.querySelector(".format-letter-confirm");
     const filesystemHint = dialog.querySelector(".format-filesystem-hint");
@@ -1072,7 +1431,14 @@ function openUsbFormatDialog({ letter, label, filesystem, size }) {
       dangerNotice.hidden = !full;
       letterConfirmField.hidden = !full;
       confirmButton.textContent = t(full ? "toolkit.usb.confirmFullFormat" : "toolkit.usb.confirmQuickFormat");
-      confirmButton.disabled = !backup.checked || (full && letterConfirm.value.trim().toUpperCase().replace(":", "") !== letter);
+      const typed = letterConfirm.value.trim().toUpperCase();
+      confirmButton.disabled = !backup.checked || (full && typed !== letter && typed !== letter + ":");
+      const name = labelInput.value.trim();
+      const fs = filesystemSelect.value;
+      const invalidLabel = name.length > (fs === "NTFS" ? 32 : 11)
+        || (fs !== "NTFS" && /[\x00-\x1f"*/:<>?\\|]/.test(name))
+        || (fs === "FAT32" && /[+,.;=\[\]]/.test(name));
+      labelInput.setCustomValidity(invalidLabel ? t("toolkit.usb.formatInvalidLabel") : "");
       filesystemHint.textContent = t(`toolkit.usb.filesystemHint.${filesystemSelect.value}`);
       dialog.querySelectorAll(".format-mode-card").forEach((card) => {
         card.classList.toggle("is-selected", card.querySelector("input").checked);
@@ -1083,11 +1449,11 @@ function openUsbFormatDialog({ letter, label, filesystem, size }) {
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       update();
-      if (confirmButton.disabled) return;
+      if (settled || confirmButton.disabled || !form.reportValidity()) return;
       settled = true;
       resolve({
         filesystem: filesystemSelect.value,
-        label: form.elements.namedItem("label").value.trim(),
+        label: labelInput.value.trim(),
         full: selectedMode() === "full",
       });
       dialog.close();
@@ -1147,15 +1513,71 @@ function openBluetoothRemoveDialog(deviceName) {
 
 function usbFormatErrorMessage(error) {
   const raw = rawErrorText(error).toLowerCase();
+  if (raw.includes("usb_format:outcome_unknown")) return t("toolkit.usb.outcomeUnknown");
   if (raw.includes("not_usb_storage")) return t("toolkit.usb.formatNotUsb");
   if (raw.includes("system_volume_forbidden")) return t("toolkit.usb.formatSystemBlocked");
-  if (raw.includes("volume_not_found")) return t("toolkit.usb.formatVolumeMissing");
+  if (raw.includes("volume_not_found")) return userErrorMessage(error, "toolkit.usb.formatVolumeMissing");
+  if (raw.includes("volume_changed")) return t("toolkit.usb.formatVolumeMissing");
   if (raw.includes("invalid_volume_label") || raw.includes("invalid label")) return t("toolkit.usb.formatInvalidLabel");
   if (raw.includes("usb_format:verification_")) return t("toolkit.usb.formatVerificationFailed");
   return userErrorMessage(error, "toolkit.usb.formatFailed");
 }
 
-function renderUsbProcessHints(processes, driveLetter = "") {
+// Discard pending scans and stale action buttons when Windows may still
+// be working. A later, explicit scan supplies a new set of targets.
+function showUsbUnconfirmed(error) {
+  const raw = rawErrorText(error);
+  const unconfirmed = /usb_(format|eject):outcome_unknown|usb_format:verification_/.test(raw);
+  if (!unconfirmed && !uncertainUsbScope.test(raw)
+      && !/usb_(open|eject|processes):target_changed|usb_format:volume_not_found/.test(raw)) return false;
+  ++usbRequestId;
+  const message = unconfirmed ? t("toolkit.usb.outcomeUnknown") : userErrorMessage(error);
+  setPanel($("usb-result"), "warn", renderOperationError(error, "usb", "errors.detectionFailed", message));
+  return true;
+}
+
+const pendingUsbHints = new WeakMap();
+
+async function refreshUsbProcessHints(listEl, letter, expectedVolumeId) {
+  if (!listEl?.isConnected || !expectedVolumeId) return;
+  const request = {};
+  pendingUsbHints.set(listEl, request);
+  listEl.innerHTML = `<li class="result-muted">${escapeHtml(t("toolkit.loading"))}</li>`;
+  let html;
+  try {
+    const rows = await invoke("usb_locking_processes", { driveLetter: `${letter}:`, expectedVolumeId });
+    if (rows.some((row) => row.drive_letter?.toUpperCase() !== letter
+        || row.volume_id?.toLowerCase() !== expectedVolumeId.toLowerCase())) {
+      throw new Error("usb_processes:target_changed");
+    }
+    html = renderUsbProcessHints(rows);
+  } catch (err) {
+    if (!listEl.isConnected || pendingUsbHints.get(listEl) !== request) return;
+    if (/usb_(processes|close):target_changed/.test(rawErrorText(err))) {
+      pendingUsbHints.delete(listEl);
+      showUsbUnconfirmed("usb_processes:target_changed");
+      return;
+    }
+    html = `<li>${renderOperationError(err, "usb_locking_processes", "toolkit.usb.usageCheckFailed")}</li>`;
+  }
+  if (listEl.isConnected && pendingUsbHints.get(listEl) === request) {
+    pendingUsbHints.delete(listEl);
+    listEl.innerHTML = html;
+  }
+}
+
+function renderUsbBlockers(result) {
+  if (!result) return "";
+  if (result.blocker_scan_failed) {
+    const warning = `<li class="result-msg warn">${escapeHtml(t("toolkit.usb.usageCheckFailed"))}</li>`;
+    return warning + (result.blockers?.length ? renderUsbProcessHints(result.blockers) : "");
+  }
+  return result.status === "busy" || ["pending_close", "windows_app", "windows_service", "outstanding_open"].includes(result.veto_type)
+    ? renderUsbProcessHints(result.blockers)
+    : "";
+}
+
+function renderUsbProcessHints(processes) {
   if (!processes?.length) {
     return `<li class="result-muted">${escapeHtml(t("toolkit.usb.noRelatedProcesses"))}</li>`;
   }
@@ -1163,7 +1585,7 @@ function renderUsbProcessHints(processes, driveLetter = "") {
     `<li class="result-msg warn">${escapeHtml(t("toolkit.usb.relatedProcessesHint"))}</li>`,
     ...processes.map(
       (process) =>
-        `<li class="lock-row"><span><strong>${escapeHtml(process.name)}</strong><span class="advanced-only advanced-inline"> · PID ${process.pid}</span>${process.path ? `<small class="advanced-only mono">${escapeHtml(process.path)}</small>` : ""}</span>${process.can_close ? `<button type="button" class="btn btn-default btn-sm btn-usb-close-process" data-pid="${process.pid}" data-process="${escapeHtml(process.name)}" data-letter="${escapeHtml(driveLetter)}">${escapeHtml(t("toolkit.usb.requestClose"))}</button>` : `<span class="result-muted">${escapeHtml(t("toolkit.usb.manualOnly"))}</span>`}</li>`,
+        `<li class="lock-row"><span><strong>${escapeHtml(process.name)}</strong> · ${escapeHtml(process.drive_letter)}:<span class="advanced-only advanced-inline"> · PID ${process.pid}</span>${process.path ? `<small class="advanced-only mono">${escapeHtml(process.path)}</small>` : ""}</span>${process.can_close && process.started_at && process.volume_id && process.drive_letter ? `<button type="button" class="btn btn-default btn-sm btn-usb-close-process" data-started-at="${escapeHtml(process.started_at)}" data-pid="${process.pid}" data-process="${escapeHtml(process.name)}" data-volume-id="${escapeHtml(process.volume_id)}" data-letter="${escapeHtml(process.drive_letter)}">${escapeHtml(t("toolkit.usb.requestClose"))}</button>` : `<span class="result-muted">${escapeHtml(t("toolkit.usb.manualOnly"))}</span>`}</li>`,
     ),
   ].join("");
 }
@@ -1207,8 +1629,26 @@ export function formatBluetoothIssue(issue) {
 }
 
 let latestBluetoothReport = null;
+let bluetoothRequestId = 0;
 
-export function renderBluetoothReport(ev) {
+async function refreshBluetooth(repair = null, showProgress = false) {
+  const request = ++bluetoothRequestId;
+  latestBluetoothReport = null;
+  const panel = $("bluetooth-result");
+  if (showProgress) setPanel(panel, "loading", `<p class="result-empty">${escapeHtml(t("toolkit.loading"))}</p>`);
+  try {
+    const report = await invoke("check_bluetooth");
+    if (request !== bluetoothRequestId) return null;
+    renderBluetoothReport(report, repair);
+    return report;
+  } catch (error) {
+    if (request === bluetoothRequestId) setPanel(panel, "warn", renderOperationError(error, "check_bluetooth"));
+    return null;
+  }
+}
+
+export function renderBluetoothReport(ev, repair = null) {
+  ++bluetoothRequestId;
   latestBluetoothReport = ev;
   const el = $("bluetooth-result");
   const issueIds = new Set((ev.issues ?? []).map((issue) => issue.id));
@@ -1232,10 +1672,10 @@ export function renderBluetoothReport(ev) {
       const connectionText = connectionKnown
         ? t(d.connected ? "toolkit.bluetooth.connected" : "toolkit.bluetooth.disconnected")
         : t("toolkit.unknown");
-      const batteryPercent = Number.isFinite(Number(d.battery_percent))
-        ? Math.min(100, Math.max(0, Number(d.battery_percent)))
+      const batteryPercent = Number.isInteger(d.battery_percent) && d.battery_percent >= 0 && d.battery_percent <= 100
+        ? d.battery_percent
         : null;
-      const battery = batteryPercent !== null && (!d.battery_state || d.battery_state === "live")
+      const battery = d.connected === true && batteryPercent !== null && d.battery_state === "live"
         ? `<span class="result-badge result-badge-${batteryPercent <= 20 ? "warn" : "ok"}">${escapeHtml(t("toolkit.bluetooth.battery", { percent: batteryPercent }))}</span>`
         : "";
       const batteryState = d.connected !== false && d.battery_state === "refreshing"
@@ -1256,8 +1696,8 @@ export function renderBluetoothReport(ev) {
           ${battery}
           ${batteryStateBadge}
           <span class="result-badge result-badge-${statusBadge}">${escapeHtml(connectionText)}</span>
-          <button type="button" class="btn btn-default btn-sm btn-bt-reconnect" data-id="${escapeHtml(d.instance_id)}">${escapeHtml(t("toolkit.bluetooth.reconnect"))}</button>
-          <button type="button" class="btn btn-subtle btn-sm btn-bt-remove" data-id="${escapeHtml(d.instance_id)}" data-name="${escapeHtml(d.name)}">${escapeHtml(t("toolkit.bluetooth.remove"))}</button>
+            ${ev.instance_actions && d.instance_id ? `<button type="button" class="btn btn-default btn-sm btn-bt-reconnect" data-id="${escapeHtml(d.instance_id)}">${escapeHtml(t("toolkit.bluetooth.reconnect"))}</button>
+            <button type="button" class="btn btn-subtle btn-sm btn-bt-remove" data-id="${escapeHtml(d.instance_id)}" data-name="${escapeHtml(d.name)}">${escapeHtml(t("toolkit.bluetooth.remove"))}</button>` : ""}
         </div>
       </li>`;
     })
@@ -1281,6 +1721,7 @@ export function renderBluetoothReport(ev) {
     <div class="result-head">
       <span class="result-badge result-badge-${state}">${escapeHtml(ev.healthy ? t("toolkit.ok") : t("toolkit.warn"))}</span>
       <span class="result-time">${formatTime(ev.timestamp)}</span>
+      ${!ev.instance_actions ? `<button type="button" class="btn btn-default btn-sm btn-bt-settings">Windows ${escapeHtml(t("nav.settings"))} · ${escapeHtml(t("nav.bluetooth"))}</button>` : ""}
     </div>
     <div class="result-row advanced-only"><span class="result-label">${escapeHtml(t("terms.bluetoothSupportService"))}</span><span class="result-value">${escapeHtml(formatServiceState(ev.bthserv_state))}</span></div>
     <div class="result-row advanced-only"><span class="result-label">${escapeHtml(t("terms.bluetoothAdapter"))}</span><span class="result-value">${escapeHtml(adapters)}</span></div>
@@ -1298,37 +1739,29 @@ export function renderBluetoothReport(ev) {
     </details>
   `,
   );
+  if (repair) el.insertAdjacentHTML("beforeend", renderRepairBlock(repair, !ev.healthy));
+  if (ev.devices?.some((device) => device.battery_state === "refreshing")) {
+    finishBluetoothScan(ev, repair);
+  }
 }
 
-export function applyBluetoothBatteryRefresh(devices) {
-  if (!latestBluetoothReport || !Array.isArray(devices)) return;
-  const batteryById = new Map(devices
-    .filter((device) => device?.instance_id
-      && (device.battery_state || typeof device.connected === "boolean"))
-    .map((device) => [device.instance_id, device]));
-  if (!batteryById.size) return;
-  const stateRank = { refreshing: 0, unavailable: 1, live: 2 };
-  renderBluetoothReport({
-    ...latestBluetoothReport,
-    devices: (latestBluetoothReport.devices ?? []).map((device) => {
-      const update = batteryById.get(device.instance_id);
-      if (!update) return device;
-      const next = { ...device };
-      if (typeof update.connected === "boolean") {
-        next.connected = update.connected;
-        if (!update.battery_state) {
-          next.battery_percent = null;
-          next.battery_state = null;
-        }
-      }
-      if (next.connected !== false && update.battery_state
-        && (stateRank[update.battery_state] ?? -1) >= (stateRank[device.battery_state] ?? -1)) {
-        next.battery_percent = update.battery_percent ?? device.battery_percent;
-        next.battery_state = update.battery_state;
-      }
-      return next;
-    }),
-  });
+async function finishBluetoothScan(initial, repair) {
+  try {
+    const report = await invoke("check_bluetooth_live");
+    if (report.devices?.some((device) => device.battery_state === "refreshing")) {
+      throw new Error("Bluetooth live query returned an incomplete result");
+    }
+    if (latestBluetoothReport === initial) renderBluetoothReport(report, repair);
+  } catch (error) {
+    if (latestBluetoothReport !== initial) return;
+    renderBluetoothReport({
+      ...initial,
+      devices: initial.devices.map((device) => device.battery_state === "refreshing"
+        ? { ...device, connected: null, battery_percent: null, battery_state: "unavailable" }
+        : device),
+    }, repair);
+    $("bluetooth-result").insertAdjacentHTML("beforeend", renderOperationError(error, "check_bluetooth_live"));
+  }
 }
 
 function formatDeviceProblem(problem) {
@@ -1409,12 +1842,14 @@ export function renderDevicesReport(report) {
   const el = $("devices-result");
   const missingEssential = report.network_missing || report.display_missing;
   const hasProblems = Boolean(report.problems?.length);
-  const state = missingEssential ? "crit" : hasProblems ? "warn" : "ok";
+  const state = missingEssential ? "crit" : hasProblems || report.unknown_status_count ? "warn" : "ok";
   const guide = missingEssential
     ? renderGuidance("crit", "toolkit.devices.guide.missingTitle", "toolkit.devices.guide.missingSummary", ["toolkit.devices.guide.missingStep1", "toolkit.devices.guide.missingStep2", "toolkit.devices.guide.missingStep3"])
     : hasProblems
       ? renderGuidance("warn", "toolkit.devices.guide.problemTitle", "toolkit.devices.guide.problemSummary", ["toolkit.devices.guide.problemStep1", "toolkit.devices.guide.problemStep2"])
-      : renderGuidance("ok", "toolkit.devices.guide.okTitle", "toolkit.devices.guide.okSummary");
+      : report.unknown_status_count
+        ? renderGuidance("warn", "toolkit.unknown", "errors.detectionFailed")
+        : renderGuidance("ok", "toolkit.devices.guide.okTitle", "toolkit.devices.guide.okSummary");
   const classes = (report.classes ?? [])
     .map((item) => `<div class="device-class-tile">
       <span>${escapeHtml(t(`toolkit.devices.class.${item.id}`))}</span>
@@ -1442,7 +1877,8 @@ export function renderDevicesReport(report) {
     <div class="device-class-grid">${classes}</div>
     <div class="result-section">
       <div class="result-section-title">${escapeHtml(t("toolkit.devices.problemsTitle"))}</div>
-      <ul class="device-list">${problems || `<li class="result-muted">${escapeHtml(t("toolkit.devices.noProblems"))}</li>`}</ul>
+      <ul class="device-list">${problems || `<li class="result-muted">${escapeHtml(t(report.unknown_status_count ? "toolkit.unknown" : "toolkit.devices.noProblems"))}</li>`}</ul>
+      ${report.unknown_status_count ? `<p class="result-msg warn">${escapeHtml(t("toolkit.unknown"))} · ${report.unknown_status_count}</p>` : ""}
     </div>
   `);
 }
@@ -1461,10 +1897,22 @@ export function sortPortEntries(entries, mode = portSortMode) {
   return [...entries].sort(fn);
 }
 
-export function renderPortScan(report, { onToast } = {}) {
+export function clearPortScan() {
+  portReportCache = null;
+  $("btn-release-all-ports").disabled = true;
+  $("excluded-ranges").replaceChildren();
+}
+
+export function currentPortScan() {
+  return portReportCache;
+}
+
+export function renderPortScan(report) {
   portReportCache = report;
   const rangesEl = $("excluded-ranges");
-  if (report.excluded_ranges?.length) {
+  if (report.excluded_error) {
+    rangesEl.innerHTML = `<div class="reserved-title">${escapeHtml(t("ports.reservedTitle"))}</div>${renderOperationError(report.excluded_error, "scan_ports")}`;
+  } else if (report.excluded_ranges?.length) {
     const chips = report.excluded_ranges
       .map((r) => `<span class="reserved-chip">${r.start}–${r.end}</span>`)
       .join("");
@@ -1478,23 +1926,24 @@ export function renderPortScan(report, { onToast } = {}) {
   if (!sorted.length) {
     list.innerHTML = `<li class="empty-state">${escapeHtml(t("ports.noListeners"))}</li>`;
   } else {
-    list.innerHTML = sorted.map((e) => renderPortRow(e)).join("");
+    list.innerHTML = sorted.map((e) => renderPortRow(e, Boolean(report.scan_id && !report.excluded_error))).join("");
   }
 
   const btn = $("btn-release-all-ports");
   const n = report.releasable_count ?? 0;
-  btn.disabled = n === 0;
+  btn.disabled = n === 0 || !report.scan_id || Boolean(report.excluded_error);
   btn.textContent = n > 0 ? t("ports.releaseAllN", { n }) : t("ports.releaseAll");
-  if (onToast) onToast._ = null;
 }
 
-function renderPortRow(entry) {
+function renderPortRow(entry, verifiedScan) {
   const pid = entry.pid ?? "—";
   const proc = entry.process_name ?? "—";
   const categoryLabel = t(`ports.category.${entry.category}`);
-  const messageText = t(`ports.message.${entry.message_id}`, { state: entry.message });
+  const messageText = entry.message_id === "releasable"
+    ? t("ports.confirmWarning")
+    : t(`ports.message.${entry.message_id}`, { state: entry.message });
   let releaseBtn = "";
-  if (entry.can_terminate && entry.pid && entry.process_name) {
+  if (verifiedScan && entry.can_terminate && entry.pid && entry.process_name) {
     releaseBtn = `<button class="btn btn-default btn-sm btn-port-release" data-pid="${entry.pid}" data-process="${escapeHtml(entry.process_name)}" data-port="${entry.port}" type="button">${escapeHtml(t("ports.releaseOne"))}</button>`;
   }
   return `
@@ -1543,20 +1992,21 @@ function summarizeFullScanItem(id, command, scanItem) {
     if (networkAdapterCount(report) === 0) return { id, state: "crit", detail: t("overview.health.networkMissing") };
     if (report.network_connected === false) return { id, state: "crit", detail: t("overview.health.networkDisconnected") };
     if (report.internet_reachable === false) return { id, state: "warn", detail: t("overview.health.internetUnavailable") };
-    if (report.network_connected == null || report.internet_reachable == null || report.adapter_error || report.service_error || report.vpn_error || !report.vpn) return { id, state: "warn", detail: t("overview.health.connectivityUnknown") };
-    if (report.services?.issues?.length) return { id, state: "warn", detail: t("overview.health.networkIssue") };
+    if (report.network_connected == null || report.internet_reachable == null || !report.services || report.adapter_error || report.service_error || report.vpn_error || !report.vpn) return { id, state: "warn", detail: t("overview.health.connectivityUnknown") };
+    if (report.services.issues?.length) return { id, state: "warn", detail: t("overview.health.networkIssue") };
   } else if (id === "audio") {
-    const count = (report.playback?.length ?? 0) + (report.capture?.length ?? 0);
-    if (count === 0) return { id, state: "crit", detail: t("overview.health.audioMissing") };
-    if (report.services?.issues?.length) return { id, state: "warn", detail: t("overview.health.audioIssue") };
+    const issue = audioIssue(report);
+    if (issue) return { id, state: issue === "overview.health.audioMissing" ? "crit" : "warn", detail: t(issue) };
   } else if (id === "usb") {
-    if ((report.devices ?? []).some((device) => Number(device.problem_code) !== 0)) return { id, state: "warn", detail: t("overview.health.usbIssue") };
+    const issue = usbIssue(report);
+    if (issue) return { id, state: "warn", detail: t(issue) };
   } else if (id === "bluetooth") {
     if ((report.issues ?? []).some((issue) => issue.id === "no_radio")) return { id, state: "crit", detail: t("overview.health.bluetoothMissing") };
     if (!report.healthy) return { id, state: "warn", detail: t("overview.health.bluetoothIssue") };
   } else if (id === "devices") {
     if (report.network_missing || report.display_missing) return { id, state: "crit", detail: t("overview.health.devicesMissing") };
     if (report.problems?.length) return { id, state: "warn", detail: t("overview.health.devicesIssue", { n: report.problems.length }) };
+    if (report.unknown_status_count) return { id, state: "warn", detail: t("overview.checkFailed") };
   }
   return {
     id,
@@ -1631,28 +2081,17 @@ export function bindToolkitHandlers({ showToast }) {
 
   document.body.addEventListener("change", async (e) => {
     const slider = e.target.closest?.(".audio-volume-slider");
-    if (slider) {
-      try {
-        await invoke("set_audio_volume", { deviceId: slider.dataset.id, percent: Number(slider.value) });
-      } catch (err) {
-        notifyOperationError(showToast, err, "set_audio_volume");
-        try {
-          renderAudioReport(await invoke("diagnose_audio"));
-        } catch (scanError) {
-          console.error("[ZeroTick:diagnose_audio_after_volume_error]", scanError);
-        }
-      }
-      return;
-    }
+    if (slider) return commitAudioLevel(slider, showToast);
 
     const audioMode = e.target.closest?.(".audio-exclusive-toggle");
     if (audioMode) {
       const row = audioMode.closest(".audio-device-row");
       const allow = row?.querySelector('[data-setting="allow"]');
       const priority = row?.querySelector('[data-setting="priority"]');
-      if (!allow || !priority) return;
+      if (!allow || !priority || !audioMode.isConnected || audioMode.disabled) return;
       if (!allow.checked) priority.checked = false;
-      priority.disabled = !allow.checked;
+      allow.disabled = true;
+      priority.disabled = true;
       priority.closest(".audio-option")?.classList.toggle("is-disabled", !allow.checked);
       const mode = allow.checked ? (priority.checked ? "exclusive_priority" : "exclusive") : "shared";
       try {
@@ -1661,7 +2100,6 @@ export function bindToolkitHandlers({ showToast }) {
           kind: audioMode.dataset.kind || "playback",
           mode,
         });
-        renderAudioReport(await invoke("diagnose_audio"));
         showToast(t("toast.audioMode"), false);
       } catch (err) {
         const friendly = formatAudioModeError(err);
@@ -1670,44 +2108,51 @@ export function bindToolkitHandlers({ showToast }) {
           : friendly;
         console.error("[ZeroTick:set_audio_mode]", err);
         showToast(message, true);
-        renderAudioReport(await invoke("diagnose_audio"));
+      }
+      await refreshAudioDefaults(false);
+      if (audioMode.isConnected) {
+        allow.disabled = false;
+        priority.disabled = !allow.checked;
       }
     }
   });
 
   document.body.addEventListener("click", async (e) => {
+    const step = e.target.closest(".btn-audio-step");
+    if (step) return stepAudioVolume(step, showToast);
     const audioMute = e.target.closest(".btn-audio-mute");
     if (audioMute) {
+      if (audioMute.disabled || !audioMute.isConnected) return;
+      audioMute.disabled = true;
       try {
         await invoke("set_audio_mute", {
           deviceId: audioMute.dataset.id,
           muted: audioMute.dataset.muted !== "true",
         });
-        renderAudioReport(await invoke("diagnose_audio"));
       } catch (err) {
         notifyOperationError(showToast, err, "set_audio_mute");
       }
+      await refreshAudioDefaults(false);
+      if (audioMute.isConnected) audioMute.disabled = false;
       return;
     }
 
     const audioDefault = e.target.closest(".btn-audio-default");
     if (audioDefault) {
-      try {
-        await invoke("set_default_audio_device", {
-          deviceId: audioDefault.dataset.id,
-          kind: audioDefault.dataset.kind || "playback",
-        });
-        showToast(
-          (audioDefault.dataset.kind || "playback") === "capture"
-            ? t("toast.audioInputDefault")
-            : t("toast.audioDefault"),
-          false,
-        );
-        const r = await invoke("diagnose_audio");
-        renderAudioReport(r);
-      } catch (err) {
-        notifyOperationError(showToast, err, "set_default_audio_device");
-      }
+      await runButtonTask(audioDefault, async () => {
+        if (!audioDefault.isConnected) return;
+        ++audioRequestId;
+        const kind = audioDefault.dataset.kind || "playback";
+        try {
+          await invoke("set_default_audio_device", { deviceId: audioDefault.dataset.id, kind });
+          showToast(t(kind === "capture" ? "toast.audioInputDefault" : "toast.audioDefault"), false);
+        } catch (err) {
+          notifyOperationError(showToast, err, "set_default_audio_device", "toolkit.audio.switchUnconfirmed");
+        }
+        // The two Windows roles can change independently. Recheck the actual
+        // defaults even after a rejection, without losing the original error.
+        await refreshAudioDefaults(false);
+      });
       return;
     }
 
@@ -1715,12 +2160,9 @@ export function bindToolkitHandlers({ showToast }) {
     if (usbLock) {
       const letter = usbLock.dataset.letter;
       const listEl = $(`usb-locks-${letter}`);
-      listEl.innerHTML = `<li class="result-muted">${escapeHtml(t("toolkit.loading"))}</li>`;
-      try {
-        const procs = await invoke("usb_locking_processes", { driveLetter: `${letter}:` });
-        listEl.innerHTML = renderUsbProcessHints(procs, letter);
-      } catch (err) {
-        listEl.innerHTML = `<li>${renderOperationError(err, "usb_locking_processes", "toolkit.usb.usageCheckFailed")}</li>`;
+      const expectedVolumeId = usbTargets.get(usbLock)?.get(letter);
+      if (expectedVolumeId && listEl) {
+        await runButtonTask(usbLock, () => refreshUsbProcessHints(listEl, letter, expectedVolumeId));
       }
       return;
     }
@@ -1728,10 +2170,13 @@ export function bindToolkitHandlers({ showToast }) {
     const usbUnlock = e.target.closest(".btn-usb-unlock");
     if (usbUnlock) {
       const letter = usbUnlock.dataset.letter;
+      const expectedVolumeId = usbTargets.get(usbUnlock)?.get(letter);
+      if (!expectedVolumeId || !usbUnlock.isConnected || usbUnlock.disabled) return;
       try {
-        await invoke("usb_open_volume", { driveLetter: `${letter}:` });
+        await invoke("usb_open_volume", { driveLetter: `${letter}:`, expectedVolumeId });
         showToast(t("toolkit.usb.unlockOpened", { letter }), false);
       } catch (err) {
+        showUsbUnconfirmed(err);
         notifyOperationError(showToast, err, "usb_open_volume");
       }
       return;
@@ -1740,22 +2185,28 @@ export function bindToolkitHandlers({ showToast }) {
     const usbCloseProcess = e.target.closest(".btn-usb-close-process");
     if (usbCloseProcess) {
       const letter = usbCloseProcess.dataset.letter;
+      const expectedVolumeId = usbCloseProcess.dataset.volumeId;
+      if (!letter || !expectedVolumeId || !usbCloseProcess.isConnected || usbCloseProcess.disabled) return;
       usbCloseProcess.disabled = true;
       try {
         const result = await invoke("usb_close_process", {
           pid: Number(usbCloseProcess.dataset.pid),
           driveLetter: `${letter}:`,
+          expectedVolumeId,
           expectedProcessName: usbCloseProcess.dataset.process,
+          expectedStartedAt: usbCloseProcess.dataset.startedAt,
         });
         showToast(t(`toolkit.usb.closeResult.${result.status}`), result.status !== "requested");
         await new Promise((resolve) => window.setTimeout(resolve, 500));
-        const listEl = $(`usb-locks-${letter}`);
-        if (listEl) {
-          const processes = await invoke("usb_locking_processes", { driveLetter: `${letter}:` });
-          listEl.innerHTML = renderUsbProcessHints(processes, letter);
+        if (usbCloseProcess.isConnected) {
+          await refreshUsbProcessHints(usbCloseProcess.closest("ul"), letter, expectedVolumeId);
         }
       } catch (err) {
+        showUsbUnconfirmed(err);
         notifyOperationError(showToast, err, "usb_close_process");
+        if (usbCloseProcess.isConnected && /usb_close:(target_changed|process_query_empty|not_related_to_volume)/.test(rawErrorText(err))) {
+          await refreshUsbProcessHints(usbCloseProcess.closest("ul"), letter, expectedVolumeId);
+        }
       } finally {
         if (usbCloseProcess.isConnected) usbCloseProcess.disabled = false;
       }
@@ -1765,28 +2216,37 @@ export function bindToolkitHandlers({ showToast }) {
     const usbFormat = e.target.closest(".btn-usb-format");
     if (usbFormat) {
       runButtonTask(usbFormat, async () => {
+        const label = usbFormat.textContent;
         const letter = usbFormat.dataset.letter;
+        const expectedVolumeId = usbTargets.get(usbFormat)?.get(letter);
+        const snapshot = usbFormatTargets.get(usbFormat);
+        if (!expectedVolumeId || !snapshot || !usbFormat.isConnected) return;
         const config = await openUsbFormatDialog({
           letter,
           label: usbFormat.dataset.label || "",
           filesystem: usbFormat.dataset.filesystem || "",
           size: usbFormat.dataset.size || "0.0",
         });
-        if (!config) return;
+        if (!config || !usbFormat.isConnected || usbFormatTargets.get(usbFormat) !== snapshot
+            || usbFormat.dataset.letter !== letter) return;
         const listEl = $(`usb-locks-${letter}`);
+        pendingUsbHints.delete(listEl);
         const progressText = t(config.full ? "toolkit.usb.formattingFull" : "toolkit.usb.formattingQuick", { letter });
         usbFormat.textContent = progressText;
         if (listEl) listEl.innerHTML = `<li class="result-msg warn">${escapeHtml(progressText)}</li>`;
         try {
           await invoke("usb_format_volume", {
             driveLetter: `${letter}:`,
+            expectedVolumeId,
+            snapshot,
             filesystem: config.filesystem,
             label: config.label,
             full: config.full,
           });
           showToast(t("toolkit.usb.formatComplete", { letter }), false);
-          renderUsbReport(await invoke("diagnose_usb"));
+          await refreshUsbAfterAction(showToast);
         } catch (err) {
+          showUsbUnconfirmed(err);
           const friendly = usbFormatErrorMessage(err);
           console.error("[ZeroTick:usb_format_volume]", err);
           if (listEl) listEl.innerHTML = `<li>${renderOperationError(err, "usb_format_volume", "toolkit.usb.formatFailed", friendly)}</li>`;
@@ -1794,6 +2254,8 @@ export function bindToolkitHandlers({ showToast }) {
             ? `${friendly} ${t("errors.rawDetail")}: ${rawErrorText(err).slice(0, 280)}`
             : friendly;
           showToast(message, true);
+        } finally {
+          if (usbFormat.isConnected) usbFormat.textContent = label;
         }
       });
       return;
@@ -1803,36 +2265,65 @@ export function bindToolkitHandlers({ showToast }) {
     if (usbEjectAll) {
       runButtonTask(usbEjectAll, async () => {
         const letters = (usbEjectAll.dataset.letters || "").split(",").map((letter) => letter.trim()).filter(Boolean);
-        if (!letters.length) return;
+        const targets = usbTargets.get(usbEjectAll);
+        if (!letters.length || new Set(letters).size !== letters.length || letters.some((letter) => !targets?.get(letter))) return;
+        const label = usbEjectAll.textContent;
         usbEjectAll.textContent = t("toolkit.usb.cardReader.ejectingAll");
         const failures = [];
+        let urgentWarning = "";
+        const ejected = new Set();
         for (const letter of letters) {
+          if (ejected.has(targets.get(letter).toLowerCase())) continue;
+          if (!usbEjectAll.isConnected) {
+            urgentWarning = t("toolkit.usb.cardReader.ejectAllPartial");
+            break;
+          }
+          pendingUsbHints.delete($(`usb-locks-${letter}`));
           try {
-            const result = await invoke("usb_eject", { driveLetter: `${letter}:` });
+            const expectedVolumeId = targets.get(letter);
+            const result = await ejectUsbVolume(letter, expectedVolumeId);
+            if (result.status === "ejected") {
+              for (const id of result.ejected_volume_ids ?? []) ejected.add(id.toLowerCase());
+            }
+            if (result.status === "volume_ejected" || result.data_removed) {
+              urgentWarning = t("toast.usbVolumeEjected", { letter });
+              if (result.status !== "volume_ejected") urgentWarning += " " + usbEjectFailureMessage(result);
+            }
             if (result.status !== "ejected") failures.push({
               letter,
-              message: usbEjectFailureMessage(result),
-              blockers: result.blockers ?? [],
+              message: result.status === "volume_ejected" ? t("toast.usbVolumeEjected", { letter }) : usbEjectFailureMessage(result),
+              result,
             });
+            // Partial removal changes the membership of the enclosure.
+            // Do not apply another old confirmation to the new topology.
+            if (result.status === "volume_ejected" || result.data_removed) break;
           } catch (error) {
             failures.push({ letter, message: userErrorMessage(error) });
             console.error(`[ZeroTick:usb_eject_all:${letter}]`, error);
+            if (showUsbUnconfirmed(error)) {
+              showToast(userErrorMessage(error), true);
+              return;
+            }
+            if (rawErrorText(error).includes("usb:busy")) {
+              urgentWarning = userErrorMessage(error);
+              break;
+            }
           }
         }
-        try {
-          renderUsbReport(await invoke("diagnose_usb"));
-        } catch (error) {
-          notifyOperationError(showToast, error, "diagnose_usb_after_eject_all", "errors.detectionFailed");
-          return;
-        }
+        if (usbEjectAll.isConnected) usbEjectAll.textContent = label;
+        if (urgentWarning) showToast(urgentWarning, true);
+        const refreshed = await refreshUsbAfterAction(showToast);
+        if (!refreshed) return;
         for (const failure of failures) {
+          const current = refreshed.drives?.find((d) => d.letter.replace(":", "").toUpperCase() === failure.letter);
+          if (!current?.volume_id || current.volume_id !== targets.get(failure.letter)) continue;
           const listEl = $(`usb-locks-${failure.letter}`);
           if (listEl) listEl.innerHTML = [
             `<li class="result-msg warn">${escapeHtml(failure.message)}</li>`,
-            failure.blockers?.length ? renderUsbProcessHints(failure.blockers, failure.letter) : "",
+            renderUsbBlockers(failure.result),
           ].join("");
         }
-        showToast(
+        if (!urgentWarning) showToast(
           t(failures.length ? "toolkit.usb.cardReader.ejectAllPartial" : "toolkit.usb.cardReader.ejectAllComplete"),
           failures.length > 0,
         );
@@ -1844,28 +2335,33 @@ export function bindToolkitHandlers({ showToast }) {
     if (usbEject) {
       const letter = usbEject.dataset.letter;
       const listEl = $(`usb-locks-${letter}`);
+      pendingUsbHints.delete(listEl);
+      const expectedVolumeId = usbTargets.get(usbEject)?.get(letter);
+      if (!usbEject.isConnected || usbEject.disabled || !expectedVolumeId) return;
       const originalLabel = usbEject.textContent;
       usbEject.disabled = true;
       usbEject.textContent = t("toolkit.usb.ejecting");
       try {
-        const result = await invoke("usb_eject", { driveLetter: `${letter}:` });
+        const result = await ejectUsbVolume(letter, expectedVolumeId);
         if (result.status === "ejected" || result.status === "volume_ejected") {
           showToast(
             t(result.status === "volume_ejected" ? "toast.usbVolumeEjected" : "toast.usbEjected", { letter }),
-            false,
+            result.status === "volume_ejected",
           );
-          renderUsbReport(await invoke("diagnose_usb"));
+          await refreshUsbAfterAction(showToast);
         } else {
-          const message = usbEjectFailureMessage(result);
+          const message = result.data_removed
+            ? t("toast.usbVolumeEjected", { letter }) + " " + usbEjectFailureMessage(result)
+            : usbEjectFailureMessage(result);
           listEl.innerHTML = [
             `<li class="result-msg warn">${escapeHtml(message)}</li>`,
-            result.status === "busy" || result.veto_type === "outstanding_open"
-              ? renderUsbProcessHints(result.blockers, letter)
-              : "",
+            renderUsbBlockers(result),
           ].join("");
-          showToast(t("toolkit.usb.ejectBlockedShort"), true);
+          showToast(result.data_removed ? message : t("toolkit.usb.ejectBlockedShort"), true);
+          if (result.data_removed) await refreshUsbAfterAction(showToast);
         }
       } catch (err) {
+        showUsbUnconfirmed(err);
         notifyOperationError(showToast, err, "usb_eject");
       } finally {
         if (usbEject.isConnected) {
@@ -1876,29 +2372,45 @@ export function bindToolkitHandlers({ showToast }) {
       return;
     }
 
+    const btSettings = e.target.closest(".btn-bt-settings");
+    if (btSettings) {
+      await runButtonTask(btSettings, async () => {
+        if (!btSettings.isConnected) return;
+        bluetoothSettingsPending = true;
+        try {
+          await invoke("open_bluetooth_settings");
+        } catch (error) {
+          bluetoothSettingsPending = false;
+          notifyOperationError(showToast, error, "open_bluetooth_settings");
+        }
+      });
+      return;
+    }
+
     const btReconnect = e.target.closest(".btn-bt-reconnect");
     if (btReconnect) {
+      if (!btReconnect.isConnected || btReconnect.disabled) return;
       try {
         await invoke("bluetooth_reconnect_device", { instanceId: btReconnect.dataset.id });
         showToast(t("toast.btReconnect"), false);
-        renderBluetoothReport(await invoke("check_bluetooth"));
       } catch (err) {
         notifyOperationError(showToast, err, "bluetooth_reconnect_device");
       }
+      await refreshBluetooth();
       return;
     }
 
     const btRemove = e.target.closest(".btn-bt-remove");
     if (btRemove) {
       const deviceName = btRemove.dataset.name || t("toolkit.bluetooth.unknownDevice");
-      if (!await openBluetoothRemoveDialog(deviceName)) return;
+      if (!await openBluetoothRemoveDialog(deviceName) || !btRemove.isConnected || btRemove.disabled) return;
       try {
         await invoke("bluetooth_remove_device", { instanceId: btRemove.dataset.id });
         showToast(t("toast.btRemoved"), false);
-        renderBluetoothReport(await invoke("check_bluetooth"));
       } catch (err) {
         notifyOperationError(showToast, err, "bluetooth_remove_device");
       }
+      await refreshBluetooth();
       return;
     }
 
@@ -2006,13 +2518,36 @@ export function bindToolkitHandlers({ showToast }) {
     });
   }
 
-  $("btn-audio-scan")?.addEventListener("click", async () => {
-    setPanel($("audio-result"), "loading", `<p class="result-empty">${escapeHtml(t("toolkit.loading"))}</p>`);
-    try {
-      renderAudioReport(await invoke("diagnose_audio"));
-    } catch (err) {
-      setPanel($("audio-result"), "crit", renderOperationError(err, "diagnose_audio"));
+  $("btn-audio-scan")?.addEventListener("click", () => refreshAudioDefaults(true));
+
+  // The user makes the change in Windows. Launching the page alone is never
+  // a successful switch. Read live roles once after returning from Settings.
+  let soundSettingsPending = false;
+  let bluetoothSettingsPending = false;
+  const onSettingsReturn = () => {
+    if (document.hidden || !document.hasFocus()) return;
+    if (soundSettingsPending) {
+      soundSettingsPending = false;
+      void refreshAudioDefaults(false);
     }
+    if (bluetoothSettingsPending) {
+      bluetoothSettingsPending = false;
+      void refreshBluetooth();
+    }
+  };
+  window.addEventListener("focus", onSettingsReturn);
+  document.addEventListener("visibilitychange", onSettingsReturn);
+  $("btn-audio-settings")?.addEventListener("click", (event) => {
+    runButtonTask(event.currentTarget, async () => {
+      soundSettingsPending = true;
+      try {
+        await invoke("open_sound_settings");
+        if (soundSettingsPending) showToast(t("toolkit.audio.settingsHint"), false);
+      } catch (error) {
+        soundSettingsPending = false;
+        notifyOperationError(showToast, error, "open_sound_settings");
+      }
+    });
   });
 
   $("btn-audio-repair")?.addEventListener("click", (event) => {
@@ -2039,23 +2574,26 @@ export function bindToolkitHandlers({ showToast }) {
     });
   });
 
-  $("btn-usb-scan")?.addEventListener("click", async () => {
-    setPanel($("usb-result"), "loading", `<p class="result-empty">${escapeHtml(t("toolkit.loading"))}</p>`);
-    try {
-      renderUsbReport(await invoke("diagnose_usb_progressive"));
-    } catch (err) {
-      setPanel($("usb-result"), "crit", renderOperationError(err, "diagnose_usb"));
-    }
+  $("btn-usb-scan")?.addEventListener("click", (event) => {
+    runButtonTask(event.currentTarget, async () => {
+      const requestId = ++usbRequestId;
+      setPanel($("usb-result"), "loading", `<p class="result-empty">${escapeHtml(t("toolkit.loading"))}</p>`);
+      try {
+        const initial = await invoke("diagnose_usb_progressive", { requestId });
+        if (requestId === usbRequestId) renderUsbReport(initial);
+      } catch (err) {
+        if (requestId === usbRequestId) setPanel($("usb-result"), "crit", renderOperationError(err, "diagnose_usb"));
+      }
+    });
   });
 
   $("btn-usb-repair")?.addEventListener("click", (event) => {
     runButtonTask(event.currentTarget, async () => {
       try {
         const r = await invoke("repair_usb");
-        const report = await invoke("diagnose_usb");
-        renderUsbReport(report);
-        const remainingIssue = (report.services?.issues?.length ?? 0) > 0
-          || (report.devices ?? []).some((device) => Number(device.problem_code) !== 0);
+        const report = await refreshUsbAfterAction(showToast);
+        if (!report) return;
+        const remainingIssue = Boolean(usbIssue(report));
         $("usb-result").insertAdjacentHTML("beforeend", renderRepairBlock(r, remainingIssue));
         showRepairOutcome(showToast, r, remainingIssue);
       } catch (err) {
@@ -2064,50 +2602,48 @@ export function bindToolkitHandlers({ showToast }) {
     });
   });
 
-  $("btn-bluetooth-scan")?.addEventListener("click", async () => {
-    setPanel($("bluetooth-result"), "loading", `<p class="result-empty">${escapeHtml(t("toolkit.loading"))}</p>`);
-    try {
-      renderBluetoothReport(await invoke("check_bluetooth"));
-    } catch (err) {
-      setPanel($("bluetooth-result"), "crit", renderOperationError(err, "check_bluetooth"));
-    }
-  });
+  $("btn-bluetooth-scan")?.addEventListener("click", () => refreshBluetooth(null, true));
 
   $("btn-bluetooth-repair")?.addEventListener("click", (event) => {
     runButtonTask(event.currentTarget, async () => {
       try {
         const r = await invoke("repair_bluetooth");
-        const report = await invoke("check_bluetooth");
-        renderBluetoothReport(report);
-        const remainingIssue = !report.healthy;
-        $("bluetooth-result").insertAdjacentHTML("beforeend", renderRepairBlock(r, remainingIssue));
-        showRepairOutcome(showToast, r, remainingIssue);
+        const report = await refreshBluetooth(r);
+        showRepairOutcome(showToast, r, !report?.healthy);
       } catch (err) {
         notifyOperationError(showToast, err, "repair_bluetooth");
       }
     });
   });
 
-  $("btn-devices-scan")?.addEventListener("click", async () => {
+  let deviceScanId = 0;
+  async function refreshDevices() {
+    const scanId = ++deviceScanId;
     setPanel($("devices-result"), "loading", `<p class="result-empty">${escapeHtml(t("toolkit.loading"))}</p>`);
     try {
-      renderDevicesReport(await invoke("diagnose_devices"));
+      const report = await invoke("diagnose_devices");
+      if (scanId !== deviceScanId) return false;
+      renderDevicesReport(report);
+      return true;
     } catch (err) {
+      if (scanId !== deviceScanId) return false;
       setPanel($("devices-result"), "crit", renderOperationError(err, "diagnose_devices"));
+      return true;
     }
-  });
+  }
+  $("btn-devices-scan")?.addEventListener("click", refreshDevices);
 
   $("btn-devices-rescan")?.addEventListener("click", (event) => {
     runButtonTask(event.currentTarget, async () => {
       try {
         const result = await invoke("rescan_devices");
-        renderDevicesReport(await invoke("diagnose_devices"));
+        const currentScan = await refreshDevices();
         const message = result.success
           ? t("toolkit.devices.rescanDone")
           : result.needs_admin
             ? t("toolkit.devices.rescanAdmin")
             : t("toolkit.devices.rescanFailed");
-        $("devices-result").insertAdjacentHTML("beforeend", `<p class="repair-verdict ${result.success ? "ok" : "warn"}">${escapeHtml(message)}</p>${result.details ? `<p class="result-muted mono advanced-only">${escapeHtml(result.details)}</p>` : ""}`);
+        if (currentScan) $("devices-result").insertAdjacentHTML("beforeend", `<p class="repair-verdict ${result.success ? "ok" : "warn"}">${escapeHtml(message)}</p>${result.details ? `<p class="result-muted mono advanced-only">${escapeHtml(result.details)}</p>` : ""}`);
         showToast(message, !result.success);
       } catch (err) {
         notifyOperationError(showToast, err, "rescan_devices");
@@ -2117,14 +2653,17 @@ export function bindToolkitHandlers({ showToast }) {
 
   $("devices-result")?.addEventListener("click", async (event) => {
     const button = event.target.closest(".btn-device-driver-action");
-    if (!button) return;
+    if (!button?.isConnected || button.disabled) return;
     const row = button.closest(".toolkit-device-row");
+    if (!row?.dataset.deviceId) return;
     const problem = {
       name: row?.querySelector(".device-name")?.textContent || t("events.unknownDevice"),
       device_id: row?.dataset.deviceId,
     };
     const actionId = button.dataset.action;
-    if (!(await confirmDriverAction(problem, actionId))) return;
+    const stillSelected = () => button.isConnected && row.isConnected
+      && row.dataset.deviceId === problem.device_id && button.dataset.action === actionId;
+    if (!(await confirmDriverAction(problem, actionId)) || !stillSelected()) return;
     let infPath = null;
     if (actionId === "install_inf") {
       infPath = await open({
@@ -2132,9 +2671,10 @@ export function bindToolkitHandlers({ showToast }) {
         directory: false,
         filters: [{ name: t("toolkit.devices.infFilter"), extensions: ["inf"] }],
       });
-      if (!infPath) return;
+      if (!infPath || !stillSelected()) return;
     }
     await runButtonTask(button, async () => {
+      if (!stillSelected()) return;
       const resultEl = row?.querySelector(".driver-repair-result");
       if (resultEl) resultEl.innerHTML = `<p class="result-muted">${escapeHtml(t("toolkit.devices.repairing"))}</p>`;
       try {
@@ -2145,7 +2685,7 @@ export function bindToolkitHandlers({ showToast }) {
         });
         if (resultEl) resultEl.innerHTML = renderDriverRepairResult(result);
         showToast(t(result.verified ? "toolkit.devices.result.verified" : "toolkit.devices.result.notVerified", { code: result.after_code ?? "-" }), !result.verified);
-        if (result.verified) renderDevicesReport(await invoke("diagnose_devices"));
+        if (result.verified) await refreshDevices();
       } catch (err) {
         if (resultEl) resultEl.innerHTML = renderOperationError(err, "repair_device_driver");
         notifyOperationError(showToast, err, "repair_device_driver");

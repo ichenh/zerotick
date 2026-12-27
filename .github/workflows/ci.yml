@@ -19,6 +19,10 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: cmd
+
 jobs:
   check:
     runs-on: windows-latest
@@ -52,6 +56,9 @@ jobs:
       - name: Build frontend
         run: npm run build
 
+      - name: Simulate Windows diagnostic panels
+        run: npm run test:native
+
       - name: Rust format
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 
@@ -60,6 +67,9 @@ jobs:
 
       - name: Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Public audio APIs only
+        run: cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --lib audio
 
       - name: Rust check
         run: cargo check --manifest-path src-tauri/Cargo.toml

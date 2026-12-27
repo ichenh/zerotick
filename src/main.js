@@ -17,9 +17,10 @@ import {
 import {
   escapeHtml,
   renderBluetoothReport,
-  applyBluetoothBatteryRefresh,
   formatBluetoothIssue,
-  renderUsbReport,
+  applyUsbProgress,
+  clearPortScan,
+  currentPortScan,
   renderPortScan,
   bindToolkitHandlers,
   applyFullScanProgress,
@@ -297,8 +298,9 @@ function renderBsodCard(ev) {
     return;
   }
 
-  const state = ev.is_recent ? "crit" : "ok";
-  const recent = ev.is_recent ? t("diag.bsod.recent") : t("diag.bsod.history");
+  const hasTime = Boolean(ev.dump_time);
+  const state = !hasTime ? "warn" : ev.is_recent ? "crit" : "ok";
+  const recent = !hasTime ? t("toolkit.unknown") : ev.is_recent ? t("diag.bsod.recent") : t("diag.bsod.history");
   const code = [ev.bugcheck_code, ev.code_name].filter(Boolean).join(" · ") || "—";
   const fixIds = (ev.fixes ?? []).filter((fix) => fix.automatic).map((fix) => fix.id);
   const fixes = (ev.fixes ?? []).length
@@ -325,7 +327,7 @@ function renderBsodCard(ev) {
     `
     <div class="result-head">
       <span class="result-badge result-badge-${state}">${recent}</span>
-      <span class="result-time">${formatTime(ev.timestamp)}</span>
+      <span class="result-time">${hasTime ? escapeHtml(ev.dump_time) : "—"}</span>
     </div>
     <div class="result-section">
       <div class="result-section-title">${escapeHtml(analysisTitle)}</div>
@@ -345,7 +347,7 @@ function renderBsodCard(ev) {
     <div class="result-section">
       <div class="result-section-title">${escapeHtml(t("diag.bsod.repairs"))}</div>
       ${fixes}
-      ${!ev.is_recent ? `<p class="result-muted">${escapeHtml(t("diag.bsod.historicalRepairHint"))}</p>` : ""}
+      ${hasTime && !ev.is_recent ? `<p class="result-muted">${escapeHtml(t("diag.bsod.historicalRepairHint"))}</p>` : ""}
       ${fixIds.length ? `<button type="button" class="btn btn-accent btn-bsod-repair" data-fixes="${fixIds.join(",")}">${escapeHtml(t("diag.bsod.runRepairs"))}</button>` : ""}
       <div class="bsod-repair-results" aria-live="polite"></div>
     </div>
@@ -501,8 +503,8 @@ async function loadHistory() {
     const items = await invoke("get_device_history");
     if (!Array.isArray(items) || items.length === 0) return;
     for (const item of items) appendTimeline(item, { animate: false });
-  } catch {
-    /* 历史加载失败时忽略 */
+  } catch (error) {
+    showOperationError(error, "get_device_history", "errors.detectionFailed");
   }
 }
 
@@ -529,7 +531,7 @@ async function loadSettings() {
     $("set-close-tray").value = s.close_to_tray === false ? "0" : "1";
     const localeEl = $("set-locale");
     if (s.locale) localeEl.value = s.locale;
-    setLocale(s.locale);
+    await setLocale(s.locale);
     if (s.locale) localeEl.value = normalizeLocale(s.locale);
     renderLanguageList();
     refreshSelectMenus();
@@ -537,8 +539,8 @@ async function loadSettings() {
     if (autostartError) {
       showOperationError(autostartError, "autostart", "errors.autostartSetupFailed");
     }
-  } catch {
-    /* 使用默认值 */
+  } catch (error) {
+    showOperationError(error, "get_settings", "errors.detectionFailed");
   } finally {
     settingsLoaded = true;
   }
@@ -628,7 +630,8 @@ function saveSettingsImmediately() {
     .catch(() => {})
     .then(async () => {
       const previous = appSettings;
-        const shouldElevate = payload.run_as_admin;
+      const shouldElevate = payload.run_as_admin && (!previous.run_as_admin
+        || (payload.launch_at_startup && !previous.launch_at_startup));
       try {
         const saved = await invoke("save_settings", { settings: payload });
         const localeChanged = normalizeLocale(previous.locale) !== normalizeLocale(saved.locale);
@@ -641,7 +644,6 @@ function saveSettingsImmediately() {
           document.documentElement.classList.toggle("show-advanced", Boolean(saved.advanced_display));
         }
         if (localeChanged || timelineOrderChanged) {
-          setLocale(saved.locale);
           await Promise.all([syncWindowTitle(), reloadTimeline()]);
         } else if (timelineLimitChanged) {
           trimTimeline();
@@ -657,6 +659,12 @@ function saveSettingsImmediately() {
           }
         }
       } catch (err) {
+        if ($("set-launch-startup").checked === payload.launch_at_startup) {
+          $("set-launch-startup").checked = previous.launch_at_startup;
+        }
+        if ($("set-run-as-admin").checked === payload.run_as_admin) {
+          $("set-run-as-admin").checked = previous.run_as_admin;
+        }
         showOperationError(err, "save_settings", "toast.saveFailed");
       }
     });
@@ -706,11 +714,16 @@ function setLanguagePopover(open) {
   trigger.setAttribute("aria-expanded", String(open));
 }
 
-function chooseInstalledLanguage(code) {
+async function chooseInstalledLanguage(code) {
   if (!isLocaleInstalled(code)) return;
+  try {
+    if (!await setLocale(code)) return;
+  } catch (error) {
+    showOperationError(error, "load_locale");
+    return;
+  }
   appSettings.locale_auto_configured = true;
   $("set-locale").value = code;
-  setLocale(code);
   refreshStaticPanels();
   renderLanguageList();
   setLanguagePopover(false);
@@ -725,15 +738,11 @@ function preferredSystemLocale() {
   return "en";
 }
 
-function configureInitialLanguage() {
+async function configureInitialLanguage() {
   if (appSettings.locale_auto_configured) return;
   const saved = matchSupportedLocale(appSettings.locale);
   const target = saved !== "en" ? saved : preferredSystemLocale();
-  appSettings.locale_auto_configured = true;
-  $("set-locale").value = target;
-  setLocale(target);
-  refreshStaticPanels();
-  saveSettingsImmediately();
+  await chooseInstalledLanguage(target);
 }
 
 function bindLanguagePicker() {
@@ -855,27 +864,8 @@ async function bindEvents() {
     }
   });
 
-  await listen("bluetooth-battery-refresh", ({ payload: ev }) => {
-    applyBluetoothBatteryRefresh(ev.devices);
-  });
-
-  await listen("usb-storage-refresh", ({ payload: report }) => {
-    renderUsbReport(report);
-  });
-
-  await listen("usb-storage-refresh-error", ({ payload: error }) => {
-    const panel = $("usb-result");
-    const completion = panel?.querySelector("[data-usb-completion]");
-    if (completion) {
-      completion.innerHTML = renderOperationError(
-        error,
-        "diagnose_usb_background",
-        "errors.detectionFailed",
-      );
-      panel.classList.remove("result-ok");
-      panel.classList.add("result-warn");
-    }
-  });
+  await listen("usb-storage-refresh", ({ payload }) => applyUsbProgress(payload));
+  await listen("usb-storage-refresh-error", ({ payload }) => applyUsbProgress(payload));
 
   await listen("bsod-alert", ({ payload: ev }) => {
     renderBsodCard(ev);
@@ -898,6 +888,8 @@ async function bindEvents() {
 async function scanPorts(force = false) {
   if (portsScanPromise) return portsScanPromise;
   if (portsLoaded && !force) return;
+  clearPortScan();
+  portsLoaded = false;
   $("port-list").innerHTML = `<li class="empty-state">${escapeHtml(t("ports.scanning"))}</li>`;
   portsScanPromise = (async () => {
     try {
@@ -912,20 +904,20 @@ async function scanPorts(force = false) {
   return portsScanPromise;
 }
 
-function confirmPortTermination({ pid, processName, port }) {
+function confirmAction({ title, items = [], warning, action }) {
   return new Promise((resolve) => {
     const dialog = document.createElement("dialog");
     dialog.className = "format-dialog";
     dialog.innerHTML = `
       <form class="format-dialog-form">
         <div class="format-dialog-header">
-          <h2>${escapeHtml(t("ports.confirmTitle"))}</h2>
-          <p>${escapeHtml(t("ports.confirmMessage", { name: processName, pid, port }))}</p>
+          <h2>${escapeHtml(title)}</h2>
+          ${items.length ? `<ul class="result-list confirmation-list">${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : ""}
         </div>
-        <div class="format-warning">${escapeHtml(t("ports.confirmWarning"))}</div>
+        ${warning ? `<div class="format-warning">${escapeHtml(warning)}</div>` : ""}
         <div class="format-dialog-actions">
-          <button type="button" class="btn port-terminate-cancel">${escapeHtml(t("ports.cancel"))}</button>
-          <button type="submit" class="btn btn-accent">${escapeHtml(t("ports.confirmRun"))}</button>
+          <button type="button" autofocus class="btn port-terminate-cancel">${escapeHtml(t("ports.cancel"))}</button>
+          <button type="submit" class="btn btn-accent">${escapeHtml(action)}</button>
         </div>
       </form>`;
     document.body.appendChild(dialog);
@@ -950,11 +942,17 @@ function confirmPortTermination({ pid, processName, port }) {
 }
 
 async function releasePort({ pid, processName, port, button }) {
-  if (!(await confirmPortTermination({ pid, processName, port }))) return;
+  const report = currentPortScan();
+  if (!report?.scan_id || report.excluded_error || !await confirmAction({
+    title: t("ports.confirmTitle"),
+    items: [t("ports.confirmMessage", { name: processName, pid, port })],
+    warning: t("ports.confirmWarning"),
+    action: t("ports.confirmRun"),
+  }) || !button.isConnected || report !== currentPortScan()) return;
   button.disabled = true;
   button.setAttribute("aria-busy", "true");
   try {
-    await invoke("release_port", { pid, expectedProcessName: processName, port });
+    await invoke("release_port", { pid, expectedProcessName: processName, port, scanId: report.scan_id });
     showToast(
       document.documentElement.classList.contains("show-advanced")
         ? t("toast.pidKilled", { pid })
@@ -973,19 +971,32 @@ async function releasePort({ pid, processName, port, button }) {
 }
 
 async function releaseAllPorts() {
+  const report = currentPortScan();
+  const btn = $("btn-release-all-ports");
+  if (btn.disabled || !report?.scan_id || report.excluded_error) return;
+  const targets = report.entries.filter((entry) => entry.can_release);
+  if (!targets.length || !await confirmAction({
+    title: btn.textContent,
+    items: targets.map(({ pid, process_name: name, port }) => t("ports.confirmMessage", { name, pid, port })),
+    warning: t("ports.confirmWarning"),
+    action: t("ports.confirmRun"),
+  }) || report !== currentPortScan()) return;
+  btn.disabled = true;
   try {
-    const r = await invoke("release_releasable_ports");
+    const r = await invoke("release_releasable_ports", { scanId: report.scan_id });
     const n = r.released_pids?.length ?? 0;
-    if (n > 0) {
-      showToast(t("toast.releasedN", { n }), false);
-    } else if (r.errors?.length) {
-      showOperationError(r.errors[0], "release_releasable_ports");
+    if (r.errors?.length) {
+      const summary = n ? t("toast.releasedN", { n }) + " · " : "";
+      const detail = document.documentElement.classList.contains("show-advanced")
+        ? r.errors.join(" · ").slice(0, 280) : userErrorMessage(r.errors[0]);
+      showToast(summary + detail, true);
     } else {
-      showToast(t("toast.nothingToRelease"), false);
+      showToast(n ? t("toast.releasedN", { n }) : t("toast.nothingToRelease"));
     }
-    await scanPorts(true);
   } catch (e) {
     showOperationError(e, "release_releasable_ports");
+  } finally {
+    await scanPorts(true);
   }
 }
 
@@ -1093,7 +1104,7 @@ async function init() {
   bindNavigation();
   bindToolkitHandlers({ showToast });
   $("set-locale").value = "en";
-  setLocale($("set-locale").value);
+  await setLocale($("set-locale").value);
   renderLanguageList();
   enhanceSelectMenus();
   refreshSelectMenus();
@@ -1147,6 +1158,8 @@ async function init() {
     button.addEventListener("click", () => openProjectUrl(button.dataset.url));
   });
   $("btn-clear-history").addEventListener("click", async () => {
+    const action = $("btn-clear-history").textContent.trim();
+    if (!await confirmAction({ title: action, action })) return;
     try {
       await invoke("clear_device_history");
       $("timeline").innerHTML = "";
@@ -1202,6 +1215,12 @@ async function init() {
     const button = event.target.closest(".btn-bsod-repair");
     if (!button) return;
     const fixIds = (button.dataset.fixes ?? "").split(",").filter(Boolean);
+    if (!fixIds.length || !await confirmAction({
+      title: t("diag.bsod.repairs"),
+      items: fixIds.map((id) => t(`diag.bsod.fix.${id}`)),
+      warning: t("diag.bsod.repairingHint"),
+      action: t("diag.bsod.runRepairs"),
+    }) || !button.isConnected) return;
     const results = button.parentElement?.querySelector(".bsod-repair-results");
     button.disabled = true;
     button.textContent = t("diag.bsod.repairing");

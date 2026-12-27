@@ -35,7 +35,7 @@ pub struct AppSettings {
     pub bluetooth_poll_secs: u64,
     /// 全面体检中每个面板允许等待的时间（秒）
     pub full_scan_timeout_secs: u64,
-    /// PowerShell / WMI 系统查询允许等待的时间（秒）
+    /// 系统查询（包括 WMI）允许等待的时间（秒）
     pub system_query_timeout_secs: u64,
     /// 网络测速整体超时（秒）
     pub network_test_timeout_secs: u64,
@@ -174,10 +174,10 @@ fn load_from_file(path: &PathBuf) -> Result<AppSettings, String> {
     serde_json::from_str(&raw).map_err(|e| format!("解析设置 JSON 失败: {e}"))
 }
 
-fn persist(path: &PathBuf, settings: &AppSettings) -> Result<(), String> {
+fn persist(path: &std::path::Path, settings: &AppSettings) -> Result<(), String> {
     let json =
         serde_json::to_string_pretty(settings).map_err(|e| format!("序列化设置失败: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("写入设置失败: {e}"))
+    crate::utils::write_atomic(path, json.as_bytes()).map_err(|e| format!("写入设置失败: {e}"))
 }
 
 #[cfg(test)]

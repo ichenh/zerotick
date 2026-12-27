@@ -62,13 +62,15 @@ ZeroTick 首先是 Windows 常规功能的聚合工具，以及故障排查和�
 ## 版本策略
 
 ```
-v0.2.5  ← 当前版本
-v0.2.6  ← 下一版常规开发（patch）
+v0.2.21 ← 当前版本
+v0.2.22 ← 下一版常规开发（patch）
 …
 v0.3.0  ← 仅用户明确确认后才升 minor
 ```
 
-**规则**：后续开发默认只 bump patch（末位）。升到 `v0.x.0` 必须等用户明确说明。
+每完成一轮有实质修改的交付，版本末位增加 1（+0.0.1），同时更新清单、锁文件、Tauri 配置和修订记录。每轮从上轮开发版本递增，不能因多轮合并发布而漏计。单轮内的审查、修正、验证重试和重新打包沿用同一版本。只有用户明确要求才升 minor 或 major。
+
+每轮保留独立的版本记录。经授权提交时按轮分别提交，提交信息标明版本号。推送和发布仍需用户明确授权。正式发布说明以最近一次实际发布为基线，合并中间开发版本的最终净变化。历史轮次见 [CONTRIBUTING.md](CONTRIBUTING.md#修订记录)。
 
 ## 发布流程（GitHub Actions）
 
@@ -102,7 +104,7 @@ v0.3.0  ← 仅用户明确确认后才升 minor
 | 前端 | Vite + Vanilla JS + CSS + i18n |
 | 后端 | Rust + Tauri 2 Commands/Events |
 | 监控 | Win32 `WM_DEVICECHANGE` 消息泵 |
-| 诊断 | Win32、WMI、PowerShell 后备查询、Minidump + Event Log / WinDbg |
+| 诊断 | Win32、COM、WMI、Minidump + Event Log / WinDbg |
 | 修复 | Win32 Services、设备管理、DNS、USB 省电与安全存储操作 |
 | 集成 | 托盘着色、Windows Toast、开机自启、dialog 导出 |
 
@@ -118,7 +120,8 @@ src-tauri/src/
 .github/workflows/ci.yml, release.yml
 scripts/checks/check-locales.mjs, scripts/checks/check-release.mjs
 scripts/ensure-icons.mjs
-scripts/extract-changelog.mjs, prepare-dev.mjs, tauri-dev-admin.mjs
+scripts/extract-changelog.mjs, scripts/prepare-dev.mjs, scripts/release.mjs
+src-tauri/examples/tauri-dev-admin.rs
 README.md, CHANGELOG.md, CONTRIBUTING.md, README.zh-CN.md, LICENSE
 ```
 

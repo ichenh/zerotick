@@ -1,7 +1,7 @@
 {
   "name": "zerotick",
   "private": true,
-  "version": "0.2.12",
+  "version": "0.2.21",
   "description": "Approachable Windows diagnostics and repair for network, audio, removable storage, Bluetooth, drivers, BSODs, and ports",
   "homepage": "https://github.com/ichenh/zerotick#readme",
   "repository": {
@@ -19,10 +19,11 @@
     "dev": "vite",
     "check:i18n": "node scripts/checks/check-locales.mjs",
     "check:release": "node scripts/checks/check-release.mjs",
+    "test:native": "node --test scripts/checks/native-panels.test.mjs",
     "build": "npm run check:i18n && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "tauri:dev:admin": "node scripts/tauri-dev-admin.mjs"
+    "tauri:dev:admin": "cargo run --locked --manifest-path src-tauri/Cargo.toml --example tauri-dev-admin"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",

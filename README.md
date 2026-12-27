@@ -140,13 +140,15 @@ npm run tauri dev
 npm run tauri:dev:admin
 ```
 
+Windows Sound settings is available on the Audio page even if one-click switching is unavailable. ZeroTick rereads the console and multimedia roles when you return. One-click switching uses an undocumented Windows interface in a separate process and does not request changes to the communications role. To exclude that interface from a build, disable the default Cargo feature `audio-switch-compat` with `--no-default-features`.
+
 ### Architecture
 
 | Layer | Implementation |
 |-------|----------------|
 | UI | Vite, Vanilla JavaScript, CSS, 37 bundled and independently validated interface languages |
 | Desktop shell | Tauri 2, tray integration, notifications, autostart, native dialogs |
-| Diagnostics | Rust orchestration with Win32 APIs, WMI, PowerShell fallbacks, Event Log, and Minidump/WinDbg analysis |
+| Diagnostics | Rust orchestration with Win32 APIs, COM, WMI, Event Log, and Minidump/WinDbg analysis |
 | Monitoring | Event-driven `WM_DEVICECHANGE` message pump plus bounded background checks |
 | Safety | Backend parameter validation, protected-process rules, elevation checks, timeouts, and explicit destructive-action confirmation |
 

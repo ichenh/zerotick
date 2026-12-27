@@ -4,18 +4,25 @@ mod adapters;
 mod icmp;
 pub mod probe;
 pub mod reset;
+mod vpn;
 pub use adapters::NetworkAdapter;
 
 use crate::services::{self, ServicesReport, NETWORK};
 use crate::utils::logging;
-use crate::utils::powershell;
 use crate::utils::process::CommandExt;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use std::io::Read;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-use windows::Win32::Networking::NetworkListManager::{INetworkListManager, NetworkListManager};
+use windows::Win32::Networking::NetworkListManager::{
+    INetworkListManager, NetworkListManager, NLM_CONNECTIVITY, NLM_CONNECTIVITY_IPV4_INTERNET,
+    NLM_CONNECTIVITY_IPV4_LOCALNETWORK, NLM_CONNECTIVITY_IPV4_NOTRAFFIC,
+    NLM_CONNECTIVITY_IPV4_SUBNET, NLM_CONNECTIVITY_IPV6_INTERNET,
+    NLM_CONNECTIVITY_IPV6_LOCALNETWORK, NLM_CONNECTIVITY_IPV6_NOTRAFFIC,
+    NLM_CONNECTIVITY_IPV6_SUBNET,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
@@ -37,25 +44,25 @@ pub struct VpnConnectionInfo {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VpnReport {
+    /// A connected system VPN or at least one valid proxy configuration.
     pub active: bool,
+    /// Only RAS confirms a live tunnel. Adapter evidence stays separate.
     pub tunnel_active: bool,
     pub connections: Vec<VpnConnectionInfo>,
     pub adapters: Vec<VpnAdapterInfo>,
     pub proxy: ProxyInfo,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ProxyInfo {
     pub active: bool,
     /// manual | pac | environment | combined | none
     pub mode: String,
-    #[serde(default)]
     pub sources: Vec<ProxySourceInfo>,
-    #[serde(default)]
     pub providers: Vec<ProxyProviderInfo>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ProxySourceInfo {
     /// manual | pac | environment
     pub kind: String,
@@ -63,7 +70,7 @@ pub struct ProxySourceInfo {
     pub address: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ProxyProviderInfo {
     pub name: String,
     pub pid: Option<u32>,
@@ -95,6 +102,7 @@ pub struct NetworkDiagReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GatewayCheck {
+    pub adapter_id: String,
     pub gateway: String,
     /// ICMP response evidence only. No reply does not establish a broken router.
     pub reachable: Option<bool>,
@@ -183,24 +191,29 @@ pub fn diagnose_after_repair() -> Result<NetworkDiagReport, String> {
 }
 
 fn diagnose_uncached() -> Result<NetworkDiagReport, String> {
-    let (services, connectivity, adapters, vpn) = std::thread::scope(|scope| {
+    let (services, connectivity, adapters, gateway_checks, vpn) = std::thread::scope(|scope| {
         let services_task = scope.spawn(|| services::diagnose_group(NETWORK));
         let connectivity_task = scope.spawn(detect_windows_connectivity);
-        let adapters_task = scope.spawn(adapters::snapshot);
-        let vpn_task = scope.spawn(detect_vpn);
+        let adapters = adapters::snapshot();
+        // Share this scan's interface addresses with proxy attribution. Gateway probes
+        // and the independent native VPN queries can then proceed concurrently.
+        let local = adapters.as_deref().ok().map(vpn::local_addresses);
+        let vpn_task = scope.spawn(move || vpn::detect(local));
+        let gateway_task = scope.spawn(move || {
+            let checks = adapters.as_deref().map(check_gateways).unwrap_or_default();
+            (adapters, checks)
+        });
         let services = services_task
             .join()
             .unwrap_or_else(|_| Err("网络服务扫描异常终止".into()));
         let connectivity = connectivity_task
             .join()
             .unwrap_or_else(|_| Err("网络连通性扫描异常终止".into()));
-        let adapters = adapters_task
+        let (adapters, gateway_checks) = gateway_task
             .join()
-            .unwrap_or_else(|_| Err("网络适配器扫描异常终止".into()));
-        let vpn = vpn_task
-            .join()
-            .unwrap_or_else(|_| Err("VPN 扫描异常终止".into()));
-        (services, connectivity, adapters, vpn)
+            .unwrap_or_else(|_| (Err("网关扫描异常终止".to_string()), Vec::new()));
+        let vpn = vpn_task.join().map_err(|_| "VPN 扫描异常终止".to_string());
+        (services, connectivity, adapters, gateway_checks, vpn)
     });
     let (services, service_error) = match services {
         Ok(report) => (report, None),
@@ -211,11 +224,11 @@ fn diagnose_uncached() -> Result<NetworkDiagReport, String> {
         Err(error) => (Vec::new(), Some(error)),
     };
     let (vpn, vpn_error) = match vpn {
-        Ok(report) => (Some(report), None),
+        Ok((report, issue)) => (Some(report), issue),
         Err(error) => (None, Some(error)),
     };
     let (network_connected, internet_reachable) = match connectivity {
-        Ok(status) => (Some(status.connected), Some(status.internet)),
+        Ok(status) => (status.connected, status.internet),
         Err(error) => {
             logging::warn(format!("Windows 网络连通性读取失败: {error}"));
             (None, None)
@@ -227,7 +240,6 @@ fn diagnose_uncached() -> Result<NetworkDiagReport, String> {
     {
         logging::warn(error);
     }
-    let gateway_checks = check_gateways(&adapters);
     // Multiple interfaces/VPNs can have different valid gateways. Do not pick
     // an arbitrary first route and present its failure as the whole network.
     let gateway = (gateway_checks.len() == 1).then(|| gateway_checks[0].gateway.clone());
@@ -261,8 +273,38 @@ fn diagnose_uncached() -> Result<NetworkDiagReport, String> {
 
 #[derive(Debug, PartialEq, Eq)]
 struct WindowsConnectivity {
-    connected: bool,
-    internet: bool,
+    connected: Option<bool>,
+    internet: Option<bool>,
+}
+
+impl WindowsConnectivity {
+    // A single NLM observation avoids combining pre- and post-roaming
+    // answers. Both NOTRAFFIC flags still indicate a local connection.
+    fn snapshot(mask: NLM_CONNECTIVITY) -> Option<Self> {
+        let internet = NLM_CONNECTIVITY_IPV4_INTERNET.0 | NLM_CONNECTIVITY_IPV6_INTERNET.0;
+        let known = internet
+            | NLM_CONNECTIVITY_IPV4_NOTRAFFIC.0
+            | NLM_CONNECTIVITY_IPV6_NOTRAFFIC.0
+            | NLM_CONNECTIVITY_IPV4_LOCALNETWORK.0
+            | NLM_CONNECTIVITY_IPV6_LOCALNETWORK.0
+            | NLM_CONNECTIVITY_IPV4_SUBNET.0
+            | NLM_CONNECTIVITY_IPV6_SUBNET.0;
+        (mask.0 & !known == 0).then_some(Self {
+            connected: Some(mask.0 != 0),
+            internet: Some(mask.0 & internet != 0),
+        })
+    }
+
+    fn fallback(connected: Option<bool>, internet: Option<bool>) -> Result<Self, String> {
+        match (connected, internet) {
+            (Some(false), Some(true)) => Err("network_connectivity:changing".into()),
+            (None, None) => Err("network_connectivity:unavailable".into()),
+            _ => Ok(Self {
+                connected,
+                internet,
+            }),
+        }
+    }
 }
 
 fn detect_windows_connectivity() -> Result<WindowsConnectivity, String> {
@@ -280,18 +322,28 @@ fn detect_windows_connectivity() -> Result<WindowsConnectivity, String> {
             let manager: INetworkListManager =
                 CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)
                     .map_err(|error| format!("network_connectivity:create_failed:{error}"))?;
-            let connected = manager
-                .IsConnected()
-                .map_err(|error| format!("network_connectivity:connected_failed:{error}"))?
-                .as_bool();
-            let internet = manager
-                .IsConnectedToInternet()
-                .map_err(|error| format!("network_connectivity:internet_failed:{error}"))?
-                .as_bool();
-            Ok(WindowsConnectivity {
-                connected,
-                internet,
-            })
+            match manager.GetConnectivity() {
+                Ok(mask) => {
+                    if let Some(snapshot) = WindowsConnectivity::snapshot(mask) {
+                        return Ok(snapshot);
+                    }
+                    logging::warn(format!("network_connectivity:unknown_mask:{}", mask.0));
+                }
+                Err(error) => logging::warn(format!("network_connectivity:snapshot:{error}")),
+            }
+            let property = |name: &str,
+                            result: windows::core::Result<
+                windows::Win32::Foundation::VARIANT_BOOL,
+            >| {
+                result
+                    .map(|v| v.as_bool())
+                    .map_err(|e| logging::warn(format!("network_connectivity:{name}:{e}")))
+                    .ok()
+            };
+            WindowsConnectivity::fallback(
+                property("connected", manager.IsConnected()),
+                property("internet", manager.IsConnectedToInternet()),
+            )
         })();
 
         if uninitialize_com {
@@ -313,7 +365,11 @@ pub fn flush_dns() -> Result<(), String> {
     }
 }
 
-fn run_system_command(name: &str, args: &[&str], timeout: Duration) -> Result<ExitStatus, String> {
+pub(crate) fn system_executable(name: &str) -> Result<std::path::PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    if !matches!(name, "netsh.exe" | "netstat.exe" | "ipconfig.exe") {
+        return Err("unknown_system_command".into());
+    }
     let mut system_directory = [0u16; 32768];
     let length = unsafe {
         windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut system_directory))
@@ -321,8 +377,14 @@ fn run_system_command(name: &str, args: &[&str], timeout: Duration) -> Result<Ex
     if length == 0 || length >= system_directory.len() {
         return Err("system_directory_unavailable".into());
     }
-    let executable =
-        std::path::PathBuf::from(String::from_utf16_lossy(&system_directory[..length])).join(name);
+    Ok(
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(&system_directory[..length]))
+            .join(name),
+    )
+}
+
+fn run_system_command(name: &str, args: &[&str], timeout: Duration) -> Result<ExitStatus, String> {
+    let executable = system_executable(name)?;
     let mut child = Command::new(executable)
         .hide_window()
         .args(args)
@@ -350,11 +412,20 @@ fn run_system_command(name: &str, args: &[&str], timeout: Duration) -> Result<Ex
     }
 }
 
+const SAMPLE_BYTES: u64 = 1_048_576;
+
 pub fn speed_test() -> Result<SpeedTestResult, String> {
     const URL: &str = "https://speed.cloudflare.com/__down?bytes=1048576";
-    let vpn_active = detect_vpn().map(|report| report.active).ok();
+    let (vpn, issue) = vpn::detect(None);
+    if let Some(message) = &issue {
+        logging::warn(format!("测速前 VPN 证据不完整: {message}"));
+    }
+    let vpn_active =
+        (vpn.active || (issue.is_none() && vpn.adapters.is_empty())).then_some(vpn.active);
     let (bytes, duration_ms) = download_speed_sample_rustls(URL)
+        .inspect_err(|error| logging::warn(format!("Rustls 测速失败: {error}")))
         .or_else(|_| download_speed_sample_curl(URL, false))
+        .inspect_err(|error| logging::warn(format!("curl 测速失败: {error}")))
         .or_else(|_| download_speed_sample_curl(URL, true))?;
     let speed_mbps = if duration_ms > 0 {
         (bytes as f64 * 8.0) / (duration_ms as f64 * 1000.0)
@@ -370,10 +441,22 @@ pub fn speed_test() -> Result<SpeedTestResult, String> {
     })
 }
 
+fn verify_sample(status: u16, bytes: u64) -> Result<(), String> {
+    // Redirects, login pages, and truncated downloads are not speed samples.
+    match (status, bytes) {
+        (200, SAMPLE_BYTES) => Ok(()),
+        (300..=399, _) => Err("speed_test:redirect".into()),
+        (200, 0) => Err("speed_test:empty".into()),
+        (200, _) => Err("speed_test:transfer".into()),
+        _ => Err("speed_test:server".into()),
+    }
+}
+
 fn download_speed_sample_rustls(url: &str) -> Result<(u64, u64), String> {
     let timeout_secs = crate::settings::get().network_test_timeout_secs;
     let connect_timeout_secs = (timeout_secs / 3).clamp(2, 10);
     let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(connect_timeout_secs))
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .user_agent("ZeroTick speed test")
@@ -386,16 +469,15 @@ fn download_speed_sample_rustls(url: &str) -> Result<(u64, u64), String> {
         .map_err(|error| format!("speed_test:{}", reqwest_error_id(&error)))?
         .error_for_status()
         .map_err(|_| "speed_test:server".to_string())?;
-    let data = response
-        .bytes()
-        .map_err(|error| format!("speed_test:{}", reqwest_error_id(&error)))?;
-    if data.is_empty() {
-        return Err("speed_test:empty".into());
-    }
-    Ok((
-        data.len() as u64,
-        started.elapsed().as_millis().max(1) as u64,
-    ))
+    let status = response.status().as_u16();
+    let bytes = std::io::copy(&mut response.take(SAMPLE_BYTES + 1), &mut std::io::sink()).map_err(
+        |error| match error.kind() {
+            std::io::ErrorKind::TimedOut => "speed_test:timeout",
+            _ => "speed_test:transfer",
+        },
+    )?;
+    verify_sample(status, bytes)?;
+    Ok((bytes, started.elapsed().as_millis().max(1) as u64))
 }
 
 fn reqwest_error_id(error: &reqwest::Error) -> &'static str {
@@ -422,7 +504,7 @@ fn download_speed_sample_curl(url: &str, ipv4_only: bool) -> Result<(u64, u64), 
     let timeout_arg = timeout_secs.to_string();
     let mut command = Command::new("curl.exe");
     command.hide_window().args([
-        "--location",
+        "--disable",
         "--fail",
         "--silent",
         "--show-error",
@@ -431,7 +513,11 @@ fn download_speed_sample_curl(url: &str, ipv4_only: bool) -> Result<(u64, u64), 
         "--max-time",
         &timeout_arg,
         "--output",
-        "-",
+        "NUL",
+        "--write-out",
+        "%{http_code} %{size_download}",
+        "--max-filesize",
+        &SAMPLE_BYTES.to_string(),
     ]);
     if ipv4_only {
         command.arg("--ipv4");
@@ -449,13 +535,18 @@ fn download_speed_sample_curl(url: &str, ipv4_only: bool) -> Result<(u64, u64), 
             curl_error_id(output.status.code())
         ));
     }
-    if output.stdout.is_empty() {
-        return Err("speed_test:empty".into());
-    }
-    Ok((
-        output.stdout.len() as u64,
-        started.elapsed().as_millis().max(1) as u64,
-    ))
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut fields = text.split_whitespace();
+    let status = fields
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or("speed_test:server")?;
+    let bytes = fields
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or("speed_test:transfer")?;
+    verify_sample(status, bytes)?;
+    Ok((bytes, started.elapsed().as_millis().max(1) as u64))
 }
 
 fn curl_error_id(code: Option<i32>) -> &'static str {
@@ -466,249 +557,13 @@ fn curl_error_id(code: Option<i32>) -> &'static str {
         Some(28) => "timeout",
         Some(35 | 51 | 58 | 59 | 60 | 77 | 80 | 82 | 83 | 90 | 91) => "tls",
         Some(47) => "redirect",
-        Some(52 | 55 | 56 | 92) => "transfer",
+        Some(18 | 52 | 55 | 56 | 63 | 92) => "transfer",
         _ => "unknown",
     }
 }
 
 pub fn repair() -> (Vec<String>, Vec<String>) {
     services::repair_group(NETWORK)
-}
-
-fn detect_vpn() -> Result<VpnReport, String> {
-    let script = r#"
-$pattern = 'VPN|TAP-Windows|TUN|WireGuard|Wintun|OpenVPN|ZeroTier|Tailscale|NordLynx|Cisco|AnyConnect|PANGP|GlobalProtect|Juniper|Pulse Secure|Fortinet|Cloudflare|WARP|Clash|Mihomo|sing-box|V2Ray|Xray|Outline|Hiddify|Neko|SSTP|IKEv2|L2TP|PPTP'
-$platformPattern = 'Hyper-V|VMware|VirtualBox|WSL|Docker|vEthernet|Loopback|Npcap'
-$defaultIndexes = @(Get-NetRoute -ErrorAction Stop | Where-Object {
-  $_.DestinationPrefix -in @('0.0.0.0/0', '::/0')
-} | Select-Object -ExpandProperty InterfaceIndex -Unique)
-$adapters = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object {
-  if ($_.Status -ne 'Up') { return $false }
-  $namedTunnel = $_.InterfaceDescription -match $pattern -or $_.Name -match $pattern
-  $defaultVirtual = $defaultIndexes -contains $_.ifIndex -and $_.HardwareInterface -eq $false -and $_.InterfaceDescription -notmatch $platformPattern -and $_.Name -notmatch $platformPattern
-  $namedTunnel -or $defaultVirtual
-} | ForEach-Object {
-  $namedTunnel = $_.InterfaceDescription -match $pattern -or $_.Name -match $pattern
-  [pscustomobject]@{
-    name = $_.Name
-    description = $_.InterfaceDescription
-    status = $_.Status
-    detection = if ($namedTunnel) { 'tunnel_name' } else { 'default_virtual_route' }
-  }
-})
-$vpnConns = @()
-if (Get-Command Get-VpnConnection -ErrorAction SilentlyContinue) {
-  $vpnConns = @(
-    Get-VpnConnection -ErrorAction SilentlyContinue
-    Get-VpnConnection -AllUserConnection -ErrorAction SilentlyContinue
-  ) | Where-Object { $_.ConnectionStatus -eq 'Connected' } | Sort-Object Name -Unique
-  $vpnConns = @($vpnConns | ForEach-Object {
-    [pscustomobject]@{ name = $_.Name; server = $_.ServerAddress; status = [string]$_.ConnectionStatus }
-  })
-}
-$inet = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
-$manualProxy = [bool]$inet.ProxyEnable -and -not [string]::IsNullOrWhiteSpace([string]$inet.ProxyServer)
-$pacProxy = -not [string]::IsNullOrWhiteSpace([string]$inet.AutoConfigURL)
-$envProxies = @($env:HTTPS_PROXY, $env:HTTP_PROXY, $env:ALL_PROXY) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Unique
-$proxyModes = @()
-if ($manualProxy) { $proxyModes += 'manual' }
-if ($pacProxy) { $proxyModes += 'pac' }
-if ($envProxies.Count -gt 0) { $proxyModes += 'environment' }
-$proxyActive = $proxyModes.Count -gt 0
-$proxyMode = if ($proxyModes.Count -gt 1) { 'combined' } elseif ($proxyModes.Count -eq 1) { $proxyModes[0] } else { 'none' }
-
-function ConvertTo-ProxyEndpoint($value) {
-  $items = @()
-  foreach ($part in @(([string]$value) -split ';')) {
-    $candidate = $part.Trim()
-    if (-not $candidate) { continue }
-    if ($candidate.Contains('=')) { $candidate = $candidate.Substring($candidate.IndexOf('=') + 1).Trim() }
-    $uriText = if ($candidate -match '^[a-zA-Z][a-zA-Z0-9+.-]*://') { $candidate } else { "http://$candidate" }
-    try {
-      $uri = [Uri]$uriText
-      if (-not $uri.Host) { continue }
-      $port = if ($uri.IsDefaultPort) { if ($uri.Scheme -eq 'https') { 443 } else { 80 } } else { $uri.Port }
-      $hostText = if ($uri.Host.Contains(':')) { "[$($uri.Host)]" } else { $uri.Host }
-      $items += [pscustomobject]@{
-        address = "$($uri.Scheme)://$hostText`:$port"
-        host = $uri.Host
-        port = $port
-      }
-    } catch { }
-  }
-  $items
-}
-
-function Get-RedactedPacAddress($value) {
-  try {
-    $uri = [Uri]([string]$value)
-    if (-not $uri.Host) { return 'PAC script' }
-    $port = if ($uri.IsDefaultPort) { '' } else { ":$($uri.Port)" }
-    "$($uri.Scheme)://$($uri.Host)$port$($uri.AbsolutePath)"
-  } catch { 'PAC script' }
-}
-
-$proxySources = @()
-$proxyEndpoints = @()
-if ($manualProxy) {
-  $endpoints = @(ConvertTo-ProxyEndpoint $inet.ProxyServer)
-  $proxyEndpoints += $endpoints
-  $proxySources += @($endpoints | ForEach-Object { [pscustomobject]@{ kind = 'manual'; address = $_.address } })
-}
-if ($pacProxy) {
-  $proxySources += [pscustomobject]@{ kind = 'pac'; address = Get-RedactedPacAddress $inet.AutoConfigURL }
-  try {
-    $pacUri = [Uri]([string]$inet.AutoConfigURL)
-    if ($pacUri.Host) {
-      $pacPort = if ($pacUri.IsDefaultPort) { if ($pacUri.Scheme -eq 'https') { 443 } else { 80 } } else { $pacUri.Port }
-      $proxyEndpoints += [pscustomobject]@{ address = Get-RedactedPacAddress $inet.AutoConfigURL; host = $pacUri.Host; port = $pacPort }
-    }
-  } catch { }
-}
-foreach ($envProxy in $envProxies) {
-  $endpoints = @(ConvertTo-ProxyEndpoint $envProxy)
-  $proxyEndpoints += $endpoints
-  $proxySources += @($endpoints | ForEach-Object { [pscustomobject]@{ kind = 'environment'; address = $_.address } })
-}
-$proxySources = @($proxySources | Sort-Object kind,address -Unique)
-
-$proxyProviders = @()
-$localHosts = @('127.0.0.1', 'localhost', '::1') + @(Get-NetIPAddress -ErrorAction SilentlyContinue | Select-Object -ExpandProperty IPAddress)
-foreach ($endpoint in @($proxyEndpoints | Where-Object { $localHosts -contains $_.host } | Sort-Object port -Unique)) {
-  $listeners = @(& "$env:SystemRoot\System32\netstat.exe" -ano -p tcp 2>$null | ForEach-Object {
-    if ($_ -match "^\s*TCP\s+\S+:$($endpoint.port)\s+\S+\s+LISTENING\s+(\d+)\s*$") {
-      [uint32]$Matches[1]
-    }
-  } | Select-Object -Unique)
-  foreach ($ownerPid in $listeners) {
-    $process = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
-    if (-not $process) { continue }
-    $displayName = $process.ProcessName
-    $processPath = try { $process.Path } catch { $null }
-    if ($processPath) {
-      try {
-        $version = (Get-Item -LiteralPath $processPath -ErrorAction Stop).VersionInfo
-        if ($version.FileDescription) { $displayName = $version.FileDescription }
-        elseif ($version.ProductName) { $displayName = $version.ProductName }
-      } catch { }
-    }
-    $proxyProviders += [pscustomobject]@{
-      name = $displayName
-      pid = [uint32]$ownerPid
-      path = $processPath
-      evidence = 'listener'
-    }
-  }
-}
-if ($proxyActive -and $proxyProviders.Count -eq 0) {
-  $knownProxyPattern = 'clash|mihomo|v2ray|xray|sing-box|nekoray|hiddify|shadowsocks|outline|warp|proxifier|surge|trojan|naiveproxy'
-  $proxyProviders = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
-    $_.ProcessName -match $knownProxyPattern
-  } | ForEach-Object {
-    $candidatePath = try { $_.Path } catch { $null }
-    [pscustomobject]@{ name = $_.ProcessName; pid = [uint32]$_.Id; path = $candidatePath; evidence = 'related_process' }
-  })
-}
-$proxyProviders = @($proxyProviders | Sort-Object pid -Unique)
-$tunnelActive = ($adapters.Count -gt 0) -or ($vpnConns.Count -gt 0)
-[pscustomobject]@{
-  active = $tunnelActive -or $proxyActive
-  tunnel_active = $tunnelActive
-  connections = $vpnConns
-  adapters = $adapters
-  proxy = [pscustomobject]@{
-    active = $proxyActive
-    mode = $proxyMode
-    sources = $proxySources
-    providers = $proxyProviders
-  }
-}
-"#;
-    let value = powershell::run_json(script)?;
-    if !value
-        .get("active")
-        .is_some_and(serde_json::Value::is_boolean)
-        || !value.get("proxy").is_some_and(serde_json::Value::is_object)
-    {
-        return Err("network_vpn:invalid_response".into());
-    }
-    Ok(parse_vpn_json(value))
-}
-
-fn parse_vpn_json(v: serde_json::Value) -> VpnReport {
-    let connections: Vec<VpnConnectionInfo> = v
-        .get("connections")
-        .and_then(|c| c.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    Some(VpnConnectionInfo {
-                        name: item.get("name")?.as_str()?.to_string(),
-                        server: item
-                            .get("server")
-                            .and_then(|s| s.as_str())
-                            .map(str::to_string),
-                        status: item
-                            .get("status")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("Connected")
-                            .to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let adapters: Vec<VpnAdapterInfo> = v
-        .get("adapters")
-        .and_then(|c| c.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    Some(VpnAdapterInfo {
-                        name: item.get("name")?.as_str()?.to_string(),
-                        description: item
-                            .get("description")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        status: item
-                            .get("status")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("Up")
-                            .to_string(),
-                        detection: item
-                            .get("detection")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("tunnel_name")
-                            .to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let proxy = v
-        .get("proxy")
-        .cloned()
-        .and_then(|value| serde_json::from_value::<ProxyInfo>(value).ok())
-        .unwrap_or_default();
-    let tunnel_active = v
-        .get("tunnel_active")
-        .and_then(|b| b.as_bool())
-        .unwrap_or(!connections.is_empty() || !adapters.is_empty());
-    let active = v
-        .get("active")
-        .and_then(|b| b.as_bool())
-        .unwrap_or(tunnel_active || proxy.active);
-
-    VpnReport {
-        active,
-        tunnel_active,
-        connections,
-        adapters,
-        proxy,
-    }
 }
 
 impl Default for VpnReport {
@@ -728,18 +583,42 @@ impl Default for VpnReport {
     }
 }
 
-fn ping_once(host: &str) -> Option<bool> {
-    icmp::ping(host)
+fn check_gateways(adapters: &[NetworkAdapter]) -> Vec<GatewayCheck> {
+    check_gateways_with(adapters, icmp::ping)
 }
 
-fn check_gateways(adapters: &[NetworkAdapter]) -> Vec<GatewayCheck> {
-    let gateways = adapters
-        .iter()
-        .filter(|adapter| adapter.oper_status == "up")
-        .flat_map(|adapter| adapter.gateways.iter().cloned())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+fn check_gateways_with(
+    adapters: &[NetworkAdapter],
+    ping: impl Fn(&str, Option<&str>) -> Option<bool> + Sync,
+) -> Vec<GatewayCheck> {
+    // Identical private gateways are common on simultaneous Wi-Fi and
+    // Ethernet. Do not apply a single default-route reply to both cards.
+    let mut gateways = Vec::new();
+    let mut routes = std::collections::HashMap::new();
+    let mut owners = std::collections::HashMap::new();
+    for adapter in adapters.iter().filter(|a| a.oper_status == "up") {
+        for gateway in &adapter.gateways {
+            *routes.entry(gateway).or_insert(0usize) += 1;
+            gateways.push((adapter, gateway));
+        }
+        for ip in adapter.ipv4_addresses.iter().chain(&adapter.ipv6_addresses) {
+            *owners.entry(ip).or_insert(0usize) += 1;
+        }
+    }
+    let probe = |adapter: &NetworkAdapter, gateway: &str, shared: bool| {
+        if !shared {
+            return ping(gateway, None);
+        }
+        let addresses = if gateway.contains(':') {
+            &adapter.ipv6_addresses
+        } else {
+            &adapter.ipv4_addresses
+        };
+        // No unique source means no safe attribution, even if a generic
+        // probe to that address could succeed through another interface.
+        let source = addresses.iter().find(|ip| owners.get(*ip) == Some(&1))?;
+        ping(gateway, Some(source))
+    };
     let mut results = Vec::new();
     // Preserve gateway tests for all candidate routes, with at most two probes
     // active at once. Each child has its own timeout and no unbounded output pipe.
@@ -747,10 +626,19 @@ fn check_gateways(adapters: &[NetworkAdapter]) -> Vec<GatewayCheck> {
         std::thread::scope(|scope| {
             let tasks = batch
                 .iter()
-                .map(|gateway| (gateway, scope.spawn(move || ping_once(gateway))))
+                .map(|&(adapter, gateway)| {
+                    let probe = &probe;
+                    let shared = routes[gateway] > 1;
+                    (
+                        adapter,
+                        gateway,
+                        scope.spawn(move || probe(adapter, gateway, shared)),
+                    )
+                })
                 .collect::<Vec<_>>();
-            for (gateway, task) in tasks {
+            for (adapter, gateway, task) in tasks {
                 results.push(GatewayCheck {
+                    adapter_id: adapter.id.clone(),
                     gateway: gateway.clone(),
                     reachable: task.join().unwrap_or(None),
                 });
@@ -762,13 +650,103 @@ fn check_gateways(adapters: &[NetworkAdapter]) -> Vec<GatewayCheck> {
 
 #[cfg(test)]
 mod tests {
-    use super::{curl_error_id, detect_windows_connectivity, parse_vpn_json};
+    use super::*;
+
+    #[test]
+    fn duplicate_gateways_are_probed_per_live_interface_and_failures_are_local() {
+        let adapter = |id: &str, status: &str, source: &str| NetworkAdapter {
+            id: id.into(),
+            oper_status: status.into(),
+            name: "same display name".into(),
+            description: String::new(),
+            kind: "other".into(),
+            if_index: 0,
+            ipv6_if_index: 0,
+            dhcp_enabled: false,
+            has_apipa: false,
+            ipv4_metric: 0,
+            ipv6_metric: 0,
+            ipv4_addresses: vec![source.into()],
+            ipv6_addresses: vec![],
+            gateways: vec!["192.168.1.1".into()],
+            dns_servers: vec![],
+        };
+        let mut adapters = [
+            adapter("wired", "up", "192.168.1.3"),
+            adapter("wifi", "up", "192.168.1.4"),
+            adapter("offline", "down", "192.168.1.3"),
+        ];
+        let checks = check_gateways_with(&adapters, |host, source| {
+            if host == "192.168.1.1" {
+                source.map(|ip| ip == "192.168.1.4")
+            } else {
+                None
+            }
+        });
+        let live = vpn::local_addresses(&adapters[1..]);
+        assert!(live.contains(&"192.168.1.4".parse().unwrap()));
+        assert!(!live.contains(&"192.168.1.3".parse().unwrap()));
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].adapter_id, "wired");
+        assert_eq!(checks[0].reachable, Some(false));
+        assert_eq!(checks[1].adapter_id, "wifi");
+        assert_eq!(checks[1].reachable, Some(true));
+        adapters[1].ipv4_addresses = adapters[0].ipv4_addresses.clone();
+        let checks = check_gateways_with(&adapters, |_, _| Some(true));
+        assert!(checks.iter().all(|check| check.reachable.is_none()));
+        adapters[1].oper_status = "down".into();
+        let checks = check_gateways_with(&adapters, |_, src| Some(src.is_none()));
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].reachable, Some(true));
+    }
+
+    #[test]
+    fn speed_requires_a_complete_fixed_size_sample() {
+        assert!(verify_sample(200, SAMPLE_BYTES).is_ok());
+        for (status, bytes) in [
+            (302, SAMPLE_BYTES),
+            (206, 4096),
+            (200, 0),
+            (200, SAMPLE_BYTES - 1),
+            (200, SAMPLE_BYTES + 1),
+        ] {
+            assert!(verify_sample(status, bytes).is_err());
+        }
+        assert_eq!(curl_error_id(Some(63)), "transfer");
+    }
 
     #[test]
     fn windows_connectivity_evidence_is_consistent() {
         let status =
             detect_windows_connectivity().expect("Network List Manager should be available");
-        assert!(!status.internet || status.connected);
+        assert_ne!(
+            (status.connected, status.internet),
+            (Some(false), Some(true))
+        );
+    }
+
+    #[test]
+    fn roaming_and_partial_nlm_reads_do_not_create_false_outages() {
+        let samples = [
+            (0, false, false),
+            (1, true, false),
+            (2, true, false),
+            (0x10, true, false),
+            (0x200, true, false),
+            (0x42, true, true),
+            (0x401, true, true),
+            (0x440, true, true),
+        ];
+        for (mask, link, internet) in samples {
+            let s = WindowsConnectivity::snapshot(NLM_CONNECTIVITY(mask)).unwrap();
+            assert_eq!((s.connected, s.internet), (Some(link), Some(internet)));
+        }
+        assert!(WindowsConnectivity::snapshot(NLM_CONNECTIVITY(0x8000)).is_none());
+        assert!(WindowsConnectivity::fallback(Some(false), Some(true)).is_err());
+        assert!(WindowsConnectivity::fallback(None, None).is_err());
+        let partial = WindowsConnectivity::fallback(Some(true), None).unwrap();
+        assert_eq!(partial.connected, Some(true));
+        assert_eq!(partial.internet, None);
     }
 
     #[test]
@@ -780,24 +758,28 @@ mod tests {
     }
 
     #[test]
-    fn proxy_provider_details_survive_json_parsing() {
-        let report = parse_vpn_json(serde_json::json!({
-            "active": true,
-            "tunnel_active": false,
-            "connections": [],
-            "adapters": [],
-            "proxy": {
-                "active": true,
-                "mode": "manual",
-                "sources": [{ "kind": "manual", "address": "http://127.0.0.1:7890" }],
-                "providers": [{
-                    "name": "Example Proxy",
-                    "pid": 42,
-                    "path": "C:\\Example\\proxy.exe",
-                    "evidence": "listener"
-                }]
-            }
-        }));
+    fn proxy_provider_details_survive_ipc_serialization() {
+        let report = super::VpnReport {
+            active: true,
+            proxy: super::ProxyInfo {
+                active: true,
+                mode: "manual".into(),
+                sources: vec![super::ProxySourceInfo {
+                    kind: "manual".into(),
+                    address: "http://127.0.0.1:7890".into(),
+                }],
+                providers: vec![super::ProxyProviderInfo {
+                    name: "Example Proxy".into(),
+                    pid: Some(42),
+                    path: Some(r"C:\Example\proxy.exe".into()),
+                    evidence: "listener".into(),
+                }],
+            },
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["proxy"]["providers"][0]["evidence"], "listener");
+        assert_eq!(value["proxy"]["providers"][0]["pid"], 42);
         assert_eq!(report.proxy.sources.len(), 1);
         assert_eq!(report.proxy.providers.len(), 1);
         assert_eq!(report.proxy.providers[0].pid, Some(42));

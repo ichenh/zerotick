@@ -4,19 +4,16 @@ use crate::events::{BsodAlertEvent, BsodFixAction};
 use crate::notify;
 use crate::settings;
 use crate::tray::{self, TrayLevel};
-use crate::utils::{logging, powershell, process::CommandExt, wmi_runner};
+use crate::utils::{command, logging, wmi_runner};
+mod eventlog;
 use chrono::{DateTime, Duration, FixedOffset, Local, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::thread;
-use std::time::{Duration as StdDuration, Instant};
+use std::time::Duration as StdDuration;
 use tauri::{AppHandle, Emitter};
-use wmi::WMIConnection;
 
-const MINIDUMP_DIR: &str = r"C:\Windows\Minidump";
 const ALERT_WINDOW: Duration = Duration::hours(24);
 const SYSTEM_REPAIR_TIMEOUT: StdDuration = StdDuration::from_secs(2 * 60 * 60);
 static SEEN_STORE: OnceLock<PathBuf> = OnceLock::new();
@@ -24,7 +21,7 @@ static SEEN_STORE: OnceLock<PathBuf> = OnceLock::new();
 #[derive(Debug, Clone)]
 pub struct BsodReport {
     pub dump_path: PathBuf,
-    pub modified_at: DateTime<Local>,
+    pub modified_at: Option<DateTime<Local>>,
     pub is_recent: bool,
     pub bugcheck_code: Option<String>,
     pub faulting_driver: Option<String>,
@@ -60,8 +57,11 @@ struct SeenDump {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct NtLogEvent {
+    #[serde(rename = "RecordNumber")]
+    record_number: Option<u32>,
+    #[serde(rename = "InsertionStrings")]
+    insertion_strings: Option<Vec<String>>,
     #[serde(rename = "EventCode")]
     event_code: Option<u32>,
     #[serde(rename = "Message")]
@@ -72,8 +72,9 @@ struct NtLogEvent {
     source_name: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct BugcheckEvent {
+    record_id: Option<u32>,
     code: Option<String>,
     driver: Option<String>,
     message: Option<String>,
@@ -108,7 +109,9 @@ pub fn report_to_event(report: &BsodReport) -> BsodAlertEvent {
         timestamp: Local::now().to_rfc3339(),
         is_recent: report.is_recent,
         dump_path: report.dump_path.display().to_string(),
-        dump_time: Some(report.modified_at.format("%Y-%m-%d %H:%M:%S").to_string()),
+        dump_time: report
+            .modified_at
+            .map(|time| time.format("%Y-%m-%d %H:%M:%S").to_string()),
         bugcheck_code: report.bugcheck_code.clone(),
         code_name: analysis.code_name,
         analysis_id: analysis.analysis_id,
@@ -157,27 +160,113 @@ fn emit_bsod_event(app: &AppHandle, report: &BsodReport) {
     }
 }
 
-pub fn analyze_latest_dump() -> windows::core::Result<Option<BsodReport>> {
-    let event_info = query_bugcheck_event();
-    let dump_dir = Path::new(MINIDUMP_DIR);
-    let latest = if dump_dir.is_dir() {
-        find_latest_dump(dump_dir)?
-    } else {
-        None
+#[derive(Debug, PartialEq, Eq)]
+enum EventRelation {
+    Related,
+    Newer,
+    Unrelated,
+}
+
+fn event_relation(event: &BugcheckEvent, path: &Path, modified: DateTime<Utc>) -> EventRelation {
+    let Some(occurred) = event.occurred_at else {
+        return EventRelation::Unrelated;
     };
+    let delta = occurred.signed_duration_since(modified);
+    // Event 1001 is normally written after reboot. Never join different named dumps.
+    let message = event
+        .message
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let different_dump = message.contains(".dmp")
+        && !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                // A short filename can be a suffix of another crash dump.
+                message.match_indices(&name).any(|(index, _)| {
+                    let prefix = message[..index].chars().next_back();
+                    let suffix = message[index + name.len()..].chars().next();
+                    let filename_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+                    !prefix.is_some_and(filename_char)
+                        && !suffix.is_some_and(filename_char)
+                        && !message[..index].ends_with('.')
+                        && !message[index + name.len()..]
+                            .strip_prefix('.')
+                            .is_some_and(|s| s.starts_with(filename_char))
+                })
+            });
+    if !different_dump && delta >= -Duration::minutes(1) && delta <= Duration::minutes(10) {
+        EventRelation::Related
+    } else if delta > Duration::zero() {
+        EventRelation::Newer
+    } else {
+        EventRelation::Unrelated
+    }
+}
+
+fn reject_conflicting_event(event: &mut BugcheckEvent, debugger_code: Option<&str>) {
+    if debugger_code
+        .zip(event.code.as_deref())
+        .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b))
+    {
+        *event = BugcheckEvent::default();
+    }
+}
+
+fn is_recent_crash(time: DateTime<Utc>) -> bool {
+    (Duration::zero()..ALERT_WINDOW).contains(&Utc::now().signed_duration_since(time))
+}
+
+pub fn analyze_latest_dump() -> Result<Option<BsodReport>, String> {
+    let latest = windows_dir().and_then(|dir| {
+        let dump_dir = dir.join("Minidump");
+        match dump_dir.try_exists() {
+            Ok(true) => find_latest_dump(&dump_dir),
+            Ok(false) => Ok(None),
+            Err(error) => Err(format!("无法访问 Minidump 目录: {error}")),
+        }
+    });
+    let event = query_bugcheck_event();
+    let mut event_info = match event {
+        Ok(info) => info,
+        Err(error) if matches!(latest, Ok(Some(_))) => {
+            logging::warn(format!("BugCheck 事件查询失败: {error}"));
+            BugcheckEvent::default()
+        }
+        Err(error) => return Err(error),
+    };
+    let mut latest = match latest {
+        Ok(value) => value,
+        Err(error)
+            if event_info.code.is_some()
+                || event_info.occurred_at.is_some()
+                || event_info.message.is_some() =>
+        {
+            logging::warn(error);
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some((path, modified)) = &latest {
+        match event_relation(&event_info, path, *modified) {
+            EventRelation::Newer => latest = None,
+            EventRelation::Unrelated => event_info = BugcheckEvent::default(),
+            EventRelation::Related => {}
+        }
+    }
     let Some((path, modified_utc)) = latest else {
-        if event_info.code.is_none() && event_info.message.is_none() {
+        if event_info.code.is_none()
+            && event_info.message.is_none()
+            && event_info.occurred_at.is_none()
+        {
             return Ok(None);
         }
-        let event_occurred_at = event_info.occurred_at;
-        let is_recent = event_occurred_at
-            .as_ref()
-            .is_some_and(|time| Utc::now().signed_duration_since(*time) < ALERT_WINDOW);
-        let occurred_utc = event_occurred_at.unwrap_or_else(Utc::now);
-        let occurred_at: DateTime<Local> = occurred_utc.into();
+        let is_recent = event_info.occurred_at.is_some_and(is_recent_crash);
         return Ok(Some(BsodReport {
             dump_path: PathBuf::new(),
-            modified_at: occurred_at,
+            modified_at: event_info.occurred_at.map(DateTime::<Local>::from),
             is_recent,
             bugcheck_code: event_info.code,
             faulting_driver: event_info.driver,
@@ -186,14 +275,20 @@ pub fn analyze_latest_dump() -> windows::core::Result<Option<BsodReport>> {
         }));
     };
     let modified_at: DateTime<Local> = modified_utc.into();
-    let is_recent = Utc::now().signed_duration_since(modified_utc) < ALERT_WINDOW;
+    let is_recent = is_recent_crash(modified_utc);
     let cached = (!is_recent)
         .then(|| load_seen_dump(&path, modified_at.timestamp_millis()))
         .flatten();
     let debugger_evidence = match cached {
-        Some(seen) if seen.debugger_attempted => seen.debugger_evidence,
+        Some(seen) if seen.debugger_evidence.is_some() => seen.debugger_evidence,
         _ => analyze_dump_with_debugger(&path),
     };
+    reject_conflicting_event(
+        &mut event_info,
+        debugger_evidence
+            .as_ref()
+            .and_then(|e| e.bugcheck_code.as_deref()),
+    );
     let bugcheck_code = debugger_evidence
         .as_ref()
         .and_then(|evidence| evidence.bugcheck_code.clone())
@@ -211,7 +306,7 @@ pub fn analyze_latest_dump() -> windows::core::Result<Option<BsodReport>> {
         .or(event_info.driver);
     Ok(Some(BsodReport {
         dump_path: path,
-        modified_at,
+        modified_at: Some(modified_at),
         is_recent,
         bugcheck_code,
         faulting_driver,
@@ -224,10 +319,18 @@ pub fn apply_repairs(fix_ids: Vec<String>) -> Result<Vec<String>, String> {
     if !crate::utils::elevated::is_elevated() {
         return Err("bsod_repair:admin_required".into());
     }
+    static REPAIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = REPAIR_LOCK
+        .try_lock()
+        .map_err(|_| "BSOD 系统检查正在运行")?;
     let mut results = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for id in fix_ids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
         let result = match id.as_str() {
-            "scan_devices" => run_pnputil_scan(),
+            "scan_devices" => rescan_hardware(),
             "check_image" => run_dism_check_health(),
             "chkdsk_scan" => run_chkdsk_scan(),
             "sfc_verify" => run_sfc_verify(),
@@ -244,66 +347,82 @@ pub fn apply_repairs(fix_ids: Vec<String>) -> Result<Vec<String>, String> {
     Ok(results)
 }
 
-fn run_pnputil_scan() -> Result<String, String> {
-    run_repair_script(
-        r#"
-$text = & pnputil.exe /scan-devices 2>&1 | Out-String
-[pscustomobject]@{ exit_code = [int]$LASTEXITCODE; output = $text.Trim() }
-"#,
-        "PnPUtil 设备扫描",
-        &[0],
-    )
+fn windows_dir() -> Result<PathBuf, String> {
+    use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    let mut path = [0u16; 261];
+    let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut path)) } as usize;
+    if len == 0 || len >= path.len() {
+        return Err("无法定位 Windows 系统目录".into());
+    }
+    use std::os::windows::ffi::OsStringExt;
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&path[..len])))
+}
+
+fn rescan_hardware() -> Result<String, String> {
+    let scan = crate::devices::rescan()?;
+    if scan.success {
+        Ok("Windows 已完成硬件重新扫描".into())
+    } else {
+        Err(format!("Windows 未能完成硬件重新扫描 ({})", scan.details))
+    }
 }
 
 fn run_dism_check_health() -> Result<String, String> {
-    run_repair_script(
-        r#"
-$text = & DISM.exe /Online /Cleanup-Image /RestoreHealth 2>&1 | Out-String
-[pscustomobject]@{ exit_code = [int]$LASTEXITCODE; output = $text.Trim() }
-"#,
+    run_maintenance(
+        "DISM.exe",
+        &["/Online", "/Cleanup-Image", "/RestoreHealth"],
         "DISM 组件存储修复",
         &[0],
     )
 }
 
 fn run_chkdsk_scan() -> Result<String, String> {
-    run_repair_script(
-        r#"
-$drive = $env:SystemDrive
-if (-not $drive) { $drive = 'C:' }
-$text = & chkdsk.exe $drive /scan 2>&1 | Out-String
-[pscustomobject]@{ exit_code = [int]$LASTEXITCODE; output = $text.Trim() }
-"#,
+    let drive = system_drive(&windows_dir()?).ok_or("无法确认系统盘")?;
+    run_maintenance(
+        "chkdsk.exe",
+        &[&drive, "/scan"],
         "CHKDSK 系统卷扫描",
         &[0, 1],
     )
 }
 
-fn run_sfc_verify() -> Result<String, String> {
-    run_repair_script(
-        r#"
-$text = & sfc.exe /scannow 2>&1 | Out-String
-[pscustomobject]@{ exit_code = [int]$LASTEXITCODE; output = $text.Trim() }
-"#,
-        "SFC 系统文件检查",
-        &[0],
-    )
+fn system_drive(path: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    if !path.is_absolute() {
+        return None;
+    }
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
+    };
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) if letter.is_ascii_alphabetic() => {
+            Some(format!("{}:", char::from(letter)))
+        }
+        _ => None,
+    }
 }
 
-fn run_repair_script(script: &str, label: &str, success_codes: &[i64]) -> Result<String, String> {
-    // DISM, SFC and online CHKDSK are explicit user-triggered maintenance tasks and can
-    // legitimately take far longer than an ordinary diagnostic query. Keep a finite
-    // upper bound without reusing the short system-query timeout.
-    let value = powershell::run_json_with_timeout(script, SYSTEM_REPAIR_TIMEOUT)?;
-    let exit_code = value
-        .get("exit_code")
-        .and_then(|item| item.as_i64())
-        .unwrap_or(-1);
-    let output = value
-        .get("output")
-        .and_then(|item| item.as_str())
-        .unwrap_or("");
-    let detail = summarize_command_output(output);
+fn run_sfc_verify() -> Result<String, String> {
+    run_maintenance("sfc.exe", &["/scannow"], "SFC 系统文件检查", &[0])
+}
+
+fn run_maintenance(
+    exe: &str,
+    args: &[&str],
+    label: &str,
+    success_codes: &[i32],
+) -> Result<String, String> {
+    // Run the actual utility so the timeout governs it, not an intermediary shell.
+    let result = command::run_command_with_timeout(
+        Command::new(windows_dir()?.join("System32").join(exe)).args(args),
+        SYSTEM_REPAIR_TIMEOUT,
+    )?;
+    let exit_code = result.status.code().unwrap_or(-1);
+    let detail = summarize_command_output(&format!(
+        "{}\n{}",
+        command::decode_os_text(&result.stdout),
+        command::decode_os_text(&result.stderr)
+    ));
     if success_codes.contains(&exit_code) {
         if !detail.is_empty() {
             logging::info(format!("{label}输出: {detail}"));
@@ -456,12 +575,15 @@ fn is_driver_module(module: &str) -> bool {
 fn is_specific_fault_module(module: &str) -> bool {
     !matches!(
         module.trim().to_ascii_lowercase().as_str(),
-        "nt" | "ntoskrnl"
+        "" | "nt"
+            | "ntoskrnl"
             | "ntoskrnl.exe"
             | "ntkrnlmp"
             | "ntkrnlmp.exe"
             | "memory_corruption"
             | "unknown"
+            | "unknown_image"
+            | "unknown_module"
     )
 }
 
@@ -474,111 +596,176 @@ fn normalize_bugcheck(code: &str) -> String {
     c
 }
 
-fn find_latest_dump(dir: &Path) -> windows::core::Result<Option<(PathBuf, DateTime<Utc>)>> {
+fn find_latest_dump(dir: &Path) -> Result<Option<(PathBuf, DateTime<Utc>)>, String> {
     let mut best: Option<(PathBuf, DateTime<Utc>)> = None;
-    let entries = std::fs::read_dir(dir).map_err(|e| {
-        windows::core::Error::new(
-            windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_PATH_NOT_FOUND.0),
-            format!("无法读取 Minidump 目录: {e}"),
-        )
-    })?;
-    for entry in entries.flatten() {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("无法读取 Minidump 目录: {e}"))?;
+    let mut failure = None;
+    for item in entries {
+        let entry = match item {
+            Ok(entry) => entry,
+            Err(error) => {
+                failure = Some(error.to_string());
+                continue;
+            }
+        };
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("dmp") {
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dmp"))
+        {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
+        let modified = match entry.metadata() {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => meta.modified(),
+            Ok(meta) if !meta.is_file() => continue,
+            Ok(_) => {
+                failure = Some("转储文件为空".to_string());
+                continue;
+            }
+            Err(error) => Err(error),
         };
-        let Some(modified) = meta.modified().ok() else {
-            continue;
+        let modified = match modified {
+            Ok(time) => time,
+            Err(error) => {
+                failure = Some(error.to_string());
+                continue;
+            }
         };
         let modified_utc: DateTime<Utc> = modified.into();
         if best.as_ref().is_none_or(|(_, t)| modified_utc > *t) {
             best = Some((path, modified_utc));
         }
     }
+    if let Some(error) = failure {
+        let reason = format!("Minidump 目录读取不完整: {error}");
+        if best.is_none() {
+            return Err(reason);
+        }
+        logging::warn(reason);
+    }
     Ok(best)
 }
 
-fn query_bugcheck_event() -> BugcheckEvent {
-    if let Ok(info) = wmi_runner::run(query_bugcheck_inner) {
-        return info;
+fn query_bugcheck_event() -> Result<BugcheckEvent, String> {
+    match eventlog::latest() {
+        Ok(mut event) => {
+            if let Some(id) = event.record_id.filter(|_| event.code.is_none()) {
+                // A localized publisher may lack message resources. A previous
+                // crash must never supply a code for this event.
+                match query_wmi_event(Some(id)) {
+                    Ok(other) if same_record(&event, &other) && other.code.is_some() => {
+                        event.code = other.code;
+                        event.driver = other.driver.or(event.driver);
+                        event.message = other.message.or(event.message);
+                    }
+                    Err(error) => logging::warn(format!("BugCheck WMI supplement: {error}")),
+                    _ => {}
+                }
+            }
+            Ok(event)
+        }
+        Err(native) => {
+            logging::warn(format!("Windows Event Log BugCheck query failed: {native}"));
+            query_wmi_event(None)
+                .map_err(|error| format!("BugCheck Event Log: {native}; WMI: {error}"))
+        }
     }
-    query_bugcheck_powershell().unwrap_or_else(|e| {
-        logging::warn(format!("BugCheck 事件查询失败: {e}"));
-        BugcheckEvent::default()
-    })
 }
 
-fn query_bugcheck_inner(wmi: &WMIConnection) -> Result<BugcheckEvent, wmi::WMIError> {
-    let query = "SELECT EventCode, Message, TimeGenerated, SourceName \
-                 FROM Win32_NTLogEvent \
-                 WHERE Logfile='System' AND EventCode=1001";
-    let mut events: Vec<NtLogEvent> = wmi.raw_query(query)?;
-    events.sort_by(|a, b| {
-        b.time_generated
-            .as_deref()
-            .unwrap_or("")
-            .cmp(a.time_generated.as_deref().unwrap_or(""))
-    });
-    let event = match events.iter().find(|event| {
-        is_bugcheck_event_source(event.source_name.as_deref())
-            && event
-                .message
-                .as_deref()
-                .and_then(parse_bugcheck_code)
-                .is_some()
-    }) {
-        Some(e) => e,
-        None => return Ok(BugcheckEvent::default()),
-    };
-    let message = event.message.clone();
-    let bugcheck = message.as_ref().and_then(|m| parse_bugcheck_code(m));
-    let driver = message.as_ref().and_then(|m| parse_faulting_driver(m));
-    Ok(BugcheckEvent {
-        code: bugcheck,
-        driver,
-        message,
-        occurred_at: event.time_generated.as_deref().and_then(parse_wmi_datetime),
-    })
+fn same_record(a: &BugcheckEvent, b: &BugcheckEvent) -> bool {
+    a.record_id.is_some()
+        && a.record_id == b.record_id
+        && matches!((a.occurred_at,b.occurred_at),(Some(left),Some(right)) if left.timestamp()==right.timestamp())
 }
 
-fn query_bugcheck_powershell() -> Result<BugcheckEvent, String> {
-    let script = r#"
-$e = Get-WinEvent -FilterHashtable @{LogName='System'; Id=1001} -MaxEvents 20 -ErrorAction SilentlyContinue |
-  Where-Object {
-    $_.ProviderName -in @('Microsoft-Windows-WER-SystemErrorReporting', 'BugCheck') -and
-    $_.Message -match '0x[0-9a-fA-F]{1,8}'
-  } |
-  Select-Object -First 1
-if (-not $e) { return $null }
-[pscustomobject]@{
-  message = [string]$e.Message
-  occurred_at = $e.TimeCreated.ToUniversalTime().ToString('o')
+fn query_wmi_event(record: Option<u32>) -> Result<BugcheckEvent, String> {
+    wmi_runner::run(move |wmi| {
+        let mut query =
+            "SELECT RecordNumber, EventCode, Message, TimeGenerated, SourceName, InsertionStrings \
+         FROM Win32_NTLogEvent WHERE Logfile='System' AND EventCode=1001"
+                .to_owned();
+        if let Some(id) = record {
+            query.push_str(&format!(" AND RecordNumber={id}"));
+        }
+        wmi.raw_query(query)
+    })
+    .and_then(select_wmi_event)
 }
-"#;
-    let val = powershell::run_json(script)?;
-    if val.is_null() {
+
+fn select_wmi_event(events: Vec<NtLogEvent>) -> Result<BugcheckEvent, String> {
+    let mut candidates: Vec<_> = events
+        .into_iter()
+        .filter(|event| {
+            event.event_code == Some(1001) && is_bugcheck_event_source(event.source_name.as_deref())
+        })
+        .map(|event| {
+            (
+                event.time_generated.as_deref().and_then(parse_wmi_datetime),
+                event,
+            )
+        })
+        .collect();
+    // Do not silently classify a missing/unreadable timestamp as older. First
+    // remove only records known to be older by time, then use the System
+    // log's wrapping record sequence for unknown times and timestamp ties.
+    let newest_time = candidates.iter().filter_map(|(time, _)| *time).max();
+    candidates.retain(|(time, _)| time.is_none() || *time == newest_time);
+    if candidates.is_empty() {
         return Ok(BugcheckEvent::default());
     }
-    let message = val
-        .get("message")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let bugcheck = message.as_ref().and_then(|m| parse_bugcheck_code(m));
-    let driver = message.as_ref().and_then(|m| parse_faulting_driver(m));
-    let occurred_at = val
-        .get("occurred_at")
-        .and_then(|v| v.as_str())
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.with_timezone(&Utc));
-    Ok(BugcheckEvent {
-        code: bugcheck,
-        driver,
-        message,
+    let newer =
+        |i: usize, j: usize| match (candidates[i].1.record_number, candidates[j].1.record_number) {
+            (Some(a), Some(b)) => a != b && a.wrapping_sub(b) < (1u32 << 31),
+            _ => false,
+        };
+    let winner = (1..candidates.len()).fold(0, |best, i| if newer(i, best) { i } else { best });
+    // Reject missing identifiers, duplicate identifiers and ambiguous wraps.
+    // A pairwise comparator alone would depend on the WMI row order.
+    if (0..candidates.len()).any(|i| i != winner && !newer(winner, i)) {
+        return Err(
+            "BugCheck event order cannot be established from times and record numbers".into(),
+        );
+    }
+    let (time, event) = candidates.swap_remove(winner);
+    let result = event_evidence(
+        event.record_number,
+        time,
+        event.message,
+        event.insertion_strings.map(|fields| fields.join("\n")),
+    );
+    if result.occurred_at.is_none() && result.message.is_none() {
+        return Err("BugCheck record has neither a readable timestamp nor event details".into());
+    }
+    Ok(result)
+}
+
+fn event_evidence(
+    record_id: Option<u32>,
+    occurred_at: Option<DateTime<Utc>>,
+    message: Option<String>,
+    raw: Option<String>,
+) -> BugcheckEvent {
+    let mut text = message.filter(|s| !s.trim().is_empty());
+    let mut code = text.as_deref().and_then(parse_bugcheck_code);
+    if code.is_none() {
+        if let Some(raw) = raw.filter(|s| !s.trim().is_empty()) {
+            code = parse_bugcheck_code(&raw);
+            text = Some(match text {
+                Some(original) if original != raw => format!("{original}\n{raw}"),
+                _ => raw,
+            });
+        }
+    }
+    if code.is_none() {
+        logging::warn("BugCheck event found without a readable stop code");
+    }
+    BugcheckEvent {
+        record_id,
         occurred_at,
-    })
+        code,
+        driver: text.as_deref().and_then(parse_faulting_driver),
+        message: text,
+    }
 }
 
 fn is_bugcheck_event_source(source: Option<&str>) -> bool {
@@ -589,7 +776,11 @@ fn is_bugcheck_event_source(source: Option<&str>) -> bool {
 }
 
 fn parse_wmi_datetime(value: &str) -> Option<DateTime<Utc>> {
-    let local = NaiveDateTime::parse_from_str(value.get(..14)?, "%Y%m%d%H%M%S").ok()?;
+    let local = if value.get(14..21)? == ".******" {
+        NaiveDateTime::parse_from_str(value.get(..14)?, "%Y%m%d%H%M%S").ok()?
+    } else {
+        NaiveDateTime::parse_from_str(value.get(..21)?, "%Y%m%d%H%M%S%.6f").ok()?
+    };
     let sign = value.as_bytes().get(21).copied();
     let offset_minutes = value.get(22..25)?.parse::<i32>().ok()?;
     let offset_seconds = offset_minutes.checked_mul(60)?;
@@ -615,6 +806,10 @@ fn parse_bugcheck_code(message: &str) -> Option<String> {
         while end < bytes.len() && end - start < 8 && bytes[end].is_ascii_hexdigit() {
             end += 1;
         }
+        if bytes.get(end).is_some_and(u8::is_ascii_hexdigit) {
+            // A 64-bit address is not a 32-bit stop code.
+            return None;
+        }
         if end > start {
             return Some(normalize_bugcheck(&message[index..end]));
         }
@@ -623,28 +818,40 @@ fn parse_bugcheck_code(message: &str) -> Option<String> {
 }
 
 fn parse_faulting_driver(message: &str) -> Option<String> {
-    let lower = message.to_lowercase();
+    // The markers are ASCII. Unicode case folding may change byte offsets
+    // before the marker and invalidate a slice into the original text.
+    let lower = message.to_ascii_lowercase();
     for marker in [
         "probably caused by",
         "faulting driver",
         "fault bucket",
         "image name",
+        "image_name",
+        "故障驱动程序",
+        "故障驅動程式",
     ] {
         if let Some(pos) = lower.find(marker) {
             let rest = &message[pos + marker.len()..];
-            if let Some(drv) = extract_sys_name(rest) {
+            if let Some(drv) = rest.lines().next().and_then(extract_sys_name) {
                 return Some(drv);
             }
         }
     }
-    extract_sys_name(message)
+    // Keep standalone insertion data, but an arbitrary path or a driver
+    // listed elsewhere in a message does not prove fault attribution.
+    if message.split_whitespace().count() == 1 {
+        extract_sys_name(message)
+    } else {
+        None
+    }
 }
 
 fn extract_sys_name(text: &str) -> Option<String> {
     for token in text.split_whitespace() {
         let cleaned = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.');
-        if cleaned.to_ascii_lowercase().ends_with(".sys") {
-            return Some(cleaned.to_ascii_lowercase());
+        let file = cleaned.rsplit(['\\', '/']).next().unwrap_or_default();
+        if file.len() > 4 && file.to_ascii_lowercase().ends_with(".sys") {
+            return Some(file.to_ascii_lowercase());
         }
     }
     None
@@ -666,7 +873,6 @@ fn analyze_dump_with_debugger(dump_path: &Path) -> Option<DebuggerEvidence> {
     );
     let mut command = Command::new(&debugger);
     command
-        .hide_window()
         .args(["-y", &symbol_path, "-z"])
         .arg(dump_path)
         .args([
@@ -717,6 +923,7 @@ fn find_cdb() -> Option<PathBuf> {
     ]
     .into_iter()
     .flatten()
+    .filter(|root| Path::new(root).is_absolute())
     {
         for arch in ["x64", "x86", "arm64"] {
             candidates.push(
@@ -732,61 +939,22 @@ fn find_cdb() -> Option<PathBuf> {
     if let Some(path) = candidates.into_iter().find(|path| path.is_file()) {
         return Some(path);
     }
-    let output = Command::new("where.exe")
-        .hide_window()
-        .arg("cdb.exe")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::trim)
-        .map(PathBuf::from)
+    // Preserve non-ASCII installation paths. Do not implicitly search the
+    // process working directory as where.exe does.
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join("cdb.exe"))
         .find(|path| path.is_file())
 }
 
 fn run_with_timeout(mut command: Command, timeout: StdDuration) -> Result<Vec<u8>, String> {
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("无法启动调试器: {error}"))?;
-    let mut stdout = child.stdout.take().ok_or("无法捕获调试器输出")?;
-    let mut stderr = child.stderr.take().ok_or("无法捕获调试器错误输出")?;
-    let stdout_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
-    });
-    let stderr_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        bytes
-    });
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|error| format!("读取调试器状态失败: {error}"))?
-        {
-            break status;
-        }
-        if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
-            return Err(format!("调试器超过 {} 秒未完成", timeout.as_secs()));
-        }
-        thread::sleep(StdDuration::from_millis(100));
-    };
-    let mut output = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
-    output.extend_from_slice(&stderr);
-    if !status.success() {
+    let result = command::run_command_with_timeout(&mut command, timeout)?;
+    let mut output = result.stdout;
+    output.extend_from_slice(&result.stderr);
+    if !result.status.success() {
         return Err(format!(
             "调试器退出码 {}: {}",
-            status.code().unwrap_or(-1),
+            result.status.code().unwrap_or(-1),
             summarize_command_output(&String::from_utf8_lossy(&output))
         ));
     }
@@ -796,8 +964,14 @@ fn run_with_timeout(mut command: Command, timeout: StdDuration) -> Result<Vec<u8
 fn parse_debugger_output(debugger: &str, output: &str) -> DebuggerEvidence {
     DebuggerEvidence {
         debugger: debugger.to_string(),
-        bugcheck_code: debugger_field(output, "BUGCHECK_CODE")
-            .map(|code| normalize_bugcheck(code.trim_start_matches("0x"))),
+        bugcheck_code: debugger_field(output, "BUGCHECK_CODE").and_then(|code| {
+            let digits = code
+                .strip_prefix("0x")
+                .or_else(|| code.strip_prefix("0X"))
+                .unwrap_or(&code);
+            (matches!(digits.len(), 1..=8) && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| normalize_bugcheck(digits))
+        }),
         module: debugger_field(output, "MODULE_NAME"),
         image: debugger_field(output, "IMAGE_NAME"),
         failure_bucket: debugger_field(output, "FAILURE_BUCKET_ID"),
@@ -849,8 +1023,11 @@ fn should_log_report(report: &BsodReport) -> bool {
     };
     let current = SeenDump {
         path: report.dump_path.display().to_string(),
-        modified_at: report.modified_at.timestamp_millis(),
-        debugger_attempted: true,
+        modified_at: report
+            .modified_at
+            .map(|time| time.timestamp_millis())
+            .unwrap_or_default(),
+        debugger_attempted: report.debugger_evidence.is_some(),
         debugger_evidence: report.debugger_evidence.clone(),
     };
     let previous = std::fs::read_to_string(store)
@@ -883,17 +1060,15 @@ fn emit_report(report: &BsodReport) {
     } else {
         format!("Dump: {}", report.dump_path.display())
     };
+    let timestamp = report
+        .modified_at
+        .map(|time| time.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| "时间未知".into());
     if report.is_recent {
         logging::critical("⚠ BSOD 高能预警 — 过去 24 小时内发生蓝屏！");
-        logging::warn(format!(
-            "{source} ({})",
-            report.modified_at.format("%Y-%m-%d %H:%M:%S")
-        ));
+        logging::warn(format!("{source} ({})", timestamp));
     } else {
-        logging::info(format!(
-            "历史 {source} ({})",
-            report.modified_at.format("%Y-%m-%d %H:%M:%S")
-        ));
+        logging::info(format!("历史 {source} ({})", timestamp));
     }
     if let Some(code) = &report.bugcheck_code {
         if report.is_recent {
@@ -931,6 +1106,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_suffix_or_backup_is_not_the_selected_dump() {
+        let time = Utc::now();
+        let path = Path::new("sample.dmp");
+        for (message, expected) in [
+            (r"C:\Windows\Minidump\SAMPLE.DMP.", EventRelation::Related),
+            ("「sample.dmp」", EventRelation::Related),
+            ("other-sample.dmp", EventRelation::Newer),
+            ("old.sample.dmp", EventRelation::Newer),
+            ("sample.dmp.bak", EventRelation::Newer),
+        ] {
+            let event = BugcheckEvent {
+                message: Some(message.to_owned()),
+                occurred_at: Some(time + Duration::seconds(10)),
+                ..Default::default()
+            };
+            assert_eq!(event_relation(&event, path, time), expected);
+        }
+    }
+
+    #[test]
+    fn system_scan_uses_only_an_absolute_local_windows_volume() {
+        assert_eq!(
+            system_drive(Path::new(r"D:\Windows")).as_deref(),
+            Some("D:")
+        );
+        for path in [r"C:Windows", r"\Windows", r"\\server\share\Windows", ""] {
+            assert_eq!(system_drive(Path::new(path)), None);
+        }
+    }
+
+    #[test]
+    fn incomplete_debugger_or_unattributed_driver_never_overrides_the_event() {
+        for code in ["?", "0x", "0xFFFF800012345678", "unavailable"] {
+            let debug = parse_debugger_output("cdb", &format!("BUGCHECK_CODE: {code}"));
+            assert!(debug.bugcheck_code.is_none());
+        }
+        assert!(!is_specific_fault_module("UNKNOWN_IMAGE"));
+        assert_eq!(parse_faulting_driver("Also loaded: unrelated.sys"), None);
+        assert_eq!(
+            parse_faulting_driver("Faulting driver: unknown\nLoaded: other.sys"),
+            None
+        );
+        assert_eq!(
+            parse_faulting_driver("故障驱动程序： Example.SYS").as_deref(),
+            Some("example.sys")
+        );
+        assert_eq!(
+            parse_faulting_driver("vendor.sys").as_deref(),
+            Some("vendor.sys")
+        );
+    }
+
+    #[test]
+    fn separates_unrelated_events_from_dump_evidence() {
+        let now = Utc::now();
+        let path = Path::new("sample.dmp");
+        let mut event = BugcheckEvent::default();
+        assert_eq!(event_relation(&event, path, now), EventRelation::Unrelated);
+        event.occurred_at = Some(now - Duration::hours(1));
+        assert_eq!(event_relation(&event, path, now), EventRelation::Unrelated);
+        event.occurred_at = Some(now + Duration::hours(1));
+        assert_eq!(event_relation(&event, path, now), EventRelation::Newer);
+        event.occurred_at = Some(now + Duration::minutes(1));
+        event.message = Some("other.dmp".into());
+        assert_eq!(event_relation(&event, path, now), EventRelation::Newer);
+        event.message = Some("SAMPLE.DMP".into());
+        assert_eq!(event_relation(&event, path, now), EventRelation::Related);
+        assert!(!is_recent_crash(now + Duration::hours(1)));
+    }
+
+    #[test]
+    fn conflicting_debugger_code_drops_event_driver() {
+        let mut event = BugcheckEvent {
+            code: Some("0x000000D1".into()),
+            driver: Some("other.sys".into()),
+            ..Default::default()
+        };
+        reject_conflicting_event(&mut event, Some("0x000000EF"));
+        assert!(event.driver.is_none());
+        assert!(event.code.is_none());
+    }
+
+    #[test]
     fn parses_bugcheck_code() {
         let msg = "The bugcheck was: 0x000000d1 (0x1, 0x2, 0x0, 0x4).";
         assert_eq!(parse_bugcheck_code(msg).as_deref(), Some("0x000000D1"));
@@ -943,6 +1201,91 @@ mod tests {
     }
 
     #[test]
+    fn wmi_fallback_uses_actual_time_and_unlocalized_parameters() {
+        let event = |time: &str, code: &str| NtLogEvent {
+            record_number: Some(1),
+            event_code: Some(1001),
+            source_name: Some("BugCheck".into()),
+            message: None,
+            insertion_strings: Some(vec![code.into(), r"C:\Windows\Minidump\saved.dmp".into()]),
+            time_generated: Some(time.into()),
+        };
+        let result = select_wmi_event(vec![
+            event("20261101013000.000000-240", "0x1"),
+            event("20261101011500.000000-300", "0x2"),
+        ])
+        .unwrap();
+        assert_eq!(result.code.as_deref(), Some("0x00000002"));
+        assert!(result.message.unwrap().contains("saved.dmp"));
+        let newest = select_wmi_event(vec![
+            event("20261101011500.000000-300", "missing"),
+            event("20261101013000.000000-240", "0x1"),
+        ])
+        .unwrap();
+        assert!(newest.code.is_none());
+        assert_eq!(newest.occurred_at, result.occurred_at);
+        assert!(select_wmi_event(Vec::new()).unwrap().code.is_none());
+        assert_eq!(parse_bugcheck_code("0xFFFF800012345678"), None);
+        assert_eq!(
+            parse_faulting_driver("İ faulting driver： example.sys").as_deref(),
+            Some("example.sys")
+        );
+        assert_eq!(
+            parse_wmi_datetime("20261101011500.345678-300")
+                .unwrap()
+                .timestamp_subsec_micros(),
+            345_678
+        );
+    }
+
+    #[test]
+    fn incomplete_bugcheck_times_use_wrapping_system_record_numbers() {
+        let known = Some("20261101011500.000000-300");
+        let entry = |id, time: Option<&str>, code: &str| NtLogEvent {
+            record_number: id,
+            time_generated: time.map(str::to_owned),
+            event_code: Some(1001),
+            source_name: Some("BugCheck".into()),
+            message: Some(code.into()),
+            insertion_strings: None,
+        };
+        for (rows, expected_missing) in [
+            (
+                vec![entry(Some(4), known, "0x1"), entry(Some(5), None, "0x2")],
+                true,
+            ),
+            (
+                vec![
+                    entry(Some(1), Some("invalid"), "0x2"),
+                    entry(Some(u32::MAX), known, "0x1"),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    entry(Some(1), known, "0x2"),
+                    entry(Some(u32::MAX), known, "0x1"),
+                ],
+                false,
+            ),
+            (
+                vec![entry(Some(5), known, "0x2"), entry(Some(4), None, "0x1")],
+                false,
+            ),
+        ] {
+            let result = select_wmi_event(rows).unwrap();
+            assert_eq!(result.code.as_deref(), Some("0x00000002"));
+            assert_eq!(result.occurred_at.is_none(), expected_missing);
+        }
+        for id in [None, Some(5), Some(5 + (1u32 << 31))] {
+            assert!(
+                select_wmi_event(vec![entry(Some(5), known, "0x1"), entry(id, None, "0x2")])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn parses_wmi_event_time_with_utc_offset() {
         let parsed = parse_wmi_datetime("20260729143015.000000+480").expect("valid WMI timestamp");
         assert_eq!(
@@ -951,6 +1294,34 @@ mod tests {
                 .single()
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn incomplete_messages_use_their_own_insertion_data() {
+        let time = Some(Utc::now());
+        let partial = event_evidence(Some(3), time, Some("Message unavailable".into()), None);
+        let full = event_evidence(
+            Some(3),
+            time,
+            partial.message.clone(),
+            Some("0xD1 (0x0,0x0)".into()),
+        );
+        assert!(same_record(&partial, &full));
+        assert_eq!(full.code.as_deref(), Some("0x000000D1"));
+        assert!(!same_record(
+            &partial,
+            &BugcheckEvent {
+                record_id: Some(4),
+                ..full.clone()
+            }
+        ));
+        assert!(!same_record(
+            &partial,
+            &BugcheckEvent {
+                occurred_at: None,
+                ..full
+            }
+        ));
     }
 
     #[test]

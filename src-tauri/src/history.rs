@@ -36,21 +36,15 @@ pub fn append(event: &DeviceEvent) {
 }
 
 /// 读取全部历史（时间正序：旧 → 新）
-pub fn list() -> Vec<DeviceEvent> {
-    let Some(mutex) = STORE.get() else {
-        return Vec::new();
-    };
-    let Ok(store) = mutex.lock() else {
-        return Vec::new();
-    };
-    store.load_inner().unwrap_or_default()
+pub fn list() -> Result<Vec<DeviceEvent>, String> {
+    let mutex = STORE.get().ok_or("历史存储未初始化")?;
+    let store = mutex.lock().map_err(|_| "历史存储锁失败")?;
+    store.load_inner()
 }
 
 /// 清空历史
 pub fn clear() -> Result<(), String> {
-    let Some(mutex) = STORE.get() else {
-        return Ok(());
-    };
+    let mutex = STORE.get().ok_or("历史存储未初始化")?;
     let Ok(store) = mutex.lock() else {
         return Err("历史存储锁失败".into());
     };
@@ -59,18 +53,16 @@ pub fn clear() -> Result<(), String> {
 }
 
 /// 导出为 JSON 字符串
-pub fn export_json() -> Result<String, String> {
-    let items = list();
-    serde_json::to_string_pretty(&items).map_err(|e| format!("导出 JSON 失败: {e}"))
+pub fn export_json(items: &[DeviceEvent]) -> Result<String, String> {
+    serde_json::to_string_pretty(items).map_err(|e| format!("导出 JSON 失败: {e}"))
 }
 
 /// 导出为 CSV 字符串
-pub fn export_csv() -> Result<String, String> {
-    let items = list();
+pub fn export_csv(items: &[DeviceEvent]) -> String {
     let mut out = String::from(
         "timestamp,event_type,category,friendly_name,vid_pid,disconnect_ms,device_path,message\n",
     );
-    for e in &items {
+    for e in items {
         out.push_str(&format!(
             "{},{},{},{},{},{},{},{}\n",
             csv_cell(&e.timestamp),
@@ -83,14 +75,16 @@ pub fn export_csv() -> Result<String, String> {
             csv_cell(&e.message),
         ));
     }
-    Ok(out)
+    out
 }
 
 fn csv_cell(value: &str) -> String {
     // Device names and paths can originate from untrusted hardware metadata. Spreadsheet
     // programs interpret cells beginning with these characters as formulas, even when the
     // CSV field is quoted. Prefix an apostrophe so exported diagnostics stay inert.
-    let value = if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    let value = if value.starts_with(['\t', '\r', '\n'])
+        || value.trim_start().starts_with(['=', '+', '-', '@'])
+    {
         format!("'{value}")
     } else {
         value.to_string()
@@ -104,10 +98,11 @@ fn csv_cell(value: &str) -> String {
 
 impl HistoryStore {
     fn load_inner(&self) -> Result<Vec<DeviceEvent>, String> {
-        if !self.path.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = fs::read_to_string(&self.path).map_err(|e| format!("读取历史失败: {e}"))?;
+        let raw = match fs::read_to_string(&self.path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("读取历史失败: {error}")),
+        };
         if raw.trim().is_empty() {
             return Ok(Vec::new());
         }
@@ -128,7 +123,8 @@ impl HistoryStore {
     fn save_inner(&self, entries: &[DeviceEvent]) -> Result<(), String> {
         let json =
             serde_json::to_string_pretty(entries).map_err(|e| format!("序列化历史失败: {e}"))?;
-        fs::write(&self.path, json).map_err(|e| format!("写入历史失败: {e}"))
+        crate::utils::write_atomic(&self.path, json.as_bytes())
+            .map_err(|e| format!("写入历史失败: {e}"))
     }
 }
 
@@ -144,6 +140,8 @@ mod export_tests {
     #[test]
     fn csv_neutralizes_spreadsheet_formulas_from_device_metadata() {
         assert_eq!(csv_cell("=1+1"), "'=1+1");
+        assert_eq!(csv_cell("   =1+1"), "'   =1+1");
+        assert_eq!(csv_cell("USB keyboard"), "USB keyboard");
         assert_eq!(csv_cell("@SUM(1,2)"), "\"'@SUM(1,2)\"");
     }
 }

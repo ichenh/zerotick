@@ -6,11 +6,11 @@ use crate::notify;
 use crate::services::{self, BLUETOOTH};
 use crate::settings;
 use crate::tray::{self, TrayLevel};
-use crate::utils::{device_name, logging, process::CommandExt, wmi_runner};
+use crate::utils::{device_name, logging, wmi_runner};
 use chrono::Local;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -23,37 +23,40 @@ use windows::Devices::Bluetooth::{
 };
 use windows::Storage::Streams::DataReader;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_DevNode_Status, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
-    SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, CM_DEVNODE_STATUS_FLAGS, CM_PROB,
+    CM_Get_DevNode_PropertyW, CM_Get_DevNode_Status, CM_Get_Device_ID_ListW,
+    CM_Get_Device_ID_List_SizeW, CM_Locate_DevNodeW, SetupDiDestroyDeviceInfoList,
+    SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW,
+    CM_DEVNODE_STATUS_FLAGS, CM_GETIDLIST_FILTER_CLASS, CM_GETIDLIST_FILTER_PRESENT,
+    CM_LOCATE_DEVNODE_NORMAL, CM_PROB, CR_BUFFER_SMALL, CR_NO_SUCH_DEVNODE, CR_SUCCESS,
     DIGCF_PRESENT, GUID_DEVCLASS_BLUETOOTH, HDEVINFO, SP_DEVINFO_DATA,
+};
+use windows::Win32::Devices::Properties::{
+    DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_FriendlyName,
+    DEVPKEY_Device_ProblemCode, DEVPROPTYPE, DEVPROP_TYPE_STRING, DEVPROP_TYPE_UINT32,
 };
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use wmi::WMIConnection;
 
 static LAST_HEALTHY: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
 static DIAGNOSE_CACHE: OnceLock<Mutex<BluetoothDiagnoseCache>> = OnceLock::new();
-static BATTERY_REFRESH_RUNNING: AtomicBool = AtomicBool::new(false);
+static DEVICE_GENERATION: AtomicU64 = AtomicU64::new(0);
 const DIAGNOSE_CACHE_TTL: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct BluetoothDiagnoseCache {
+    generation: u64,
     finished_at: Option<Instant>,
     report: Option<BluetoothReport>,
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct PnPDevice {
     #[serde(rename = "Name")]
     name: Option<String>,
-    #[serde(rename = "PNPClass")]
-    pnp_class: Option<String>,
     #[serde(rename = "ConfigManagerErrorCode")]
     error_code: Option<u32>,
-    #[serde(rename = "Status")]
-    status: Option<String>,
     #[serde(rename = "DeviceID")]
-    device_id: Option<String>,
+    device_id: String,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -77,65 +80,35 @@ pub fn diagnose() -> Result<BluetoothReport, String> {
     let mut cache = cache
         .lock()
         .map_err(|_| "Bluetooth diagnostic cache lock failed".to_string())?;
+    let generation = DEVICE_GENERATION.load(Ordering::Acquire);
     if let (Some(finished_at), Some(report)) = (cache.finished_at, cache.report.as_ref()) {
-        if finished_at.elapsed() <= DIAGNOSE_CACHE_TTL {
+        if cache.generation == generation && finished_at.elapsed() <= DIAGNOSE_CACHE_TTL {
             return Ok(report.clone());
         }
     }
 
     let mut report = diagnose_health()?;
+    ensure_generation(generation)?;
     mark_live_state_pending(&mut report);
+    cache.generation = generation;
     cache.finished_at = Some(Instant::now());
     cache.report = Some(report.clone());
     Ok(report)
 }
 
-/// Overview scans only need adapter, driver, and service health. Accessory battery
-/// reads can take tens of seconds for disconnected devices, so keep them exclusive
-/// to the full Bluetooth panel diagnostic.
+/// Adapter, driver and service evidence. Live transport and battery readings
+/// are obtained separately so a slow peripheral cannot delay this stage.
 pub fn diagnose_health() -> Result<BluetoothReport, String> {
     let started = Instant::now();
     let pnp_started = Instant::now();
-    let pnp_report = diagnose_pnp_native().or_else(|native_error| {
-        wmi_runner::run(diagnose_pnp_inner)
-            .map_err(|wmi_error| format!("native SetupAPI={native_error}; WMI={wmi_error}"))
-    });
+    let pnp_report = diagnose_pnp();
     let pnp_ms = pnp_started.elapsed().as_millis();
-    let mut service_ms = 0_u128;
-    let primary = pnp_report.and_then(|mut report| {
-        let service_started = Instant::now();
-        let service_report =
-            services::diagnose_group_native(BLUETOOTH).or_else(|native_error| {
-                logging::info(format!(
-                    "Bluetooth native service query unavailable; using WMI fallback: {native_error}"
-                ));
-                services::diagnose_group(BLUETOOTH)
-            })?;
-        service_ms = service_started.elapsed().as_millis();
-        if let Some(service) = service_report.services.first() {
-            report.bthserv_state = service.state.clone();
-            report.bthserv_start_mode = service.start_mode.clone();
-        }
-        apply_bthserv_issues(&mut report);
-        Ok(report)
+    let service_started = Instant::now();
+    let result = pnp_report.map(|mut report| {
+        add_service_evidence(&mut report);
+        report
     });
-    let result = match primary {
-        Ok(report) => Ok(report),
-        Err(e) => match diagnose_powershell() {
-            Ok(report) => {
-                logging::info(format!(
-                    "Bluetooth WMI 兼容路径不可用，PowerShell 后备诊断成功: {e}"
-                ));
-                Ok(report)
-            }
-            Err(fallback_error) => {
-                logging::warn(format!(
-                    "Bluetooth 诊断失败: WMI={e}; PowerShell={fallback_error}"
-                ));
-                Err(fallback_error)
-            }
-        },
-    };
+    let service_ms = service_started.elapsed().as_millis();
     let total_ms = started.elapsed().as_millis();
     if total_ms >= 500 {
         logging::info(format!(
@@ -143,6 +116,68 @@ pub fn diagnose_health() -> Result<BluetoothReport, String> {
         ));
     }
     result
+}
+
+fn add_service_evidence(report: &mut BluetoothReport) {
+    match services::diagnose_group(BLUETOOTH) {
+        Ok(snapshot) => {
+            if let Some(service) = snapshot.services.first() {
+                report.bthserv_state = service.state.clone();
+                report.bthserv_start_mode = service.start_mode.clone();
+            }
+        }
+        Err(error) => logging::warn(format!("Bluetooth service query failed: {error}")),
+    }
+    let missing = if !known(&report.bthserv_state) || !known(&report.bthserv_start_mode) {
+        match services::query_service_parts(BLUETOOTH[0].name) {
+            Ok((state, mode)) => merge_service_evidence(report, state, mode),
+            Err(error) => {
+                logging::warn(format!("Bluetooth service fallback unavailable: {error}"));
+                false
+            }
+        }
+    } else {
+        false
+    };
+    apply_bthserv_issues(report, missing);
+}
+
+fn known(value: &Option<String>) -> bool {
+    value
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty() && s != "Unknown")
+}
+
+// The final SCM probe returns (None, None) only on confirmed absence.
+// A missing field on an otherwise successful probe cannot erase evidence.
+fn merge_service_evidence(
+    report: &mut BluetoothReport,
+    state: Option<String>,
+    mode: Option<String>,
+) -> bool {
+    let missing = state.is_none() && mode.is_none();
+    if missing || known(&state) {
+        report.bthserv_state = state;
+    }
+    if missing || known(&mode) {
+        report.bthserv_start_mode = mode;
+    }
+    missing
+}
+
+fn diagnose_pnp() -> Result<BluetoothReport, String> {
+    diagnose_pnp_native().or_else(|setup| {
+        logging::warn(format!("Bluetooth SetupAPI query failed: {setup}"));
+        diagnose_pnp_cm().or_else(|cm| {
+            logging::warn(format!(
+                "Bluetooth Configuration Manager query failed: {cm}"
+            ));
+            wmi_runner::run(diagnose_pnp_inner).map_err(|wmi| {
+                logging::warn(format!("Bluetooth WMI query failed: {wmi}"));
+                format!("Bluetooth SetupAPI={setup}, CM={cm}, WMI={wmi}")
+            })
+        })
+    })
 }
 
 struct DeviceInfoSet(HDEVINFO);
@@ -172,68 +207,101 @@ fn diagnose_pnp_native() -> Result<BluetoothReport, String> {
             cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
             ..Default::default()
         };
-        if unsafe { SetupDiEnumDeviceInfo(device_info.0, index, &mut device) }.is_err() {
-            break;
+        if let Err(error) = unsafe { SetupDiEnumDeviceInfo(device_info.0, index, &mut device) } {
+            if error.code()
+                == windows::core::HRESULT::from_win32(
+                    windows::Win32::Foundation::ERROR_NO_MORE_ITEMS.0,
+                )
+            {
+                break;
+            }
+            return Err(format!("Bluetooth device enumeration failed: {error}"));
         }
         index += 1;
         let mut instance_buffer = [0_u16; 512];
-        if unsafe {
+        unsafe {
             SetupDiGetDeviceInstanceIdW(device_info.0, &device, Some(&mut instance_buffer), None)
         }
-        .is_err()
-        {
-            continue;
-        }
+        .map_err(|error| format!("Bluetooth instance ID unavailable: {error}"))?;
         let instance_length = instance_buffer
             .iter()
             .position(|value| *value == 0)
             .unwrap_or(instance_buffer.len());
         let instance_id = String::from_utf16_lossy(&instance_buffer[..instance_length]);
-        let name = device_name::resolve_instance_id(&instance_id)
-            .unwrap_or_else(|| "Bluetooth device".into());
-        let mut status = CM_DEVNODE_STATUS_FLAGS(0);
-        let mut problem = CM_PROB(0);
-        let problem_code =
-            (unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, device.DevInst, 0) }
-                == windows::Win32::Devices::DeviceAndDriverInstallation::CR_SUCCESS)
-                .then_some(problem.0);
+        add_pnp_device(&mut report, instance_id, None, problem_code(device.DevInst));
+    }
+    Ok(finish_pnp(report))
+}
 
-        if is_bluetooth_adapter_id(&instance_id) {
-            report.adapter_devices.push(name.clone());
-        }
-        match problem_code {
-            Some(code) if code != 0 => {
+fn problem_code(node: u32) -> Option<u32> {
+    let mut status = CM_DEVNODE_STATUS_FLAGS(0);
+    let mut problem = CM_PROB(0);
+    if unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, node, 0) } == CR_SUCCESS {
+        return Some(problem.0);
+    }
+    let mut code = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let mut kind = DEVPROPTYPE::default();
+    let result = unsafe {
+        CM_Get_DevNode_PropertyW(
+            node,
+            &DEVPKEY_Device_ProblemCode,
+            &mut kind,
+            Some(std::ptr::from_mut(&mut code).cast()),
+            &mut size,
+            0,
+        )
+    };
+    (result == CR_SUCCESS && kind == DEVPROP_TYPE_UINT32 && size == 4).then_some(code)
+}
+
+fn add_pnp_device(
+    report: &mut BluetoothReport,
+    instance_id: String,
+    name: Option<String>,
+    problem_code: Option<u32>,
+) {
+    let name = name
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| device_name::resolve_instance_id(&instance_id))
+        .unwrap_or_else(|| "Bluetooth device".into());
+    if is_bluetooth_adapter_id(&instance_id) {
+        report.adapter_devices.push(name.clone());
+    }
+    match problem_code {
+        Some(0) => {}
+        code => {
+            let id = if code.is_some() {
                 report.error_devices.push(name.clone());
-                report.issues.push(BluetoothIssue {
-                    id: "driver_error".into(),
-                    name: Some(name.clone()),
-                    state: None,
-                    code: Some(code),
-                });
-            }
-            None => report.issues.push(BluetoothIssue {
-                id: "driver_status_unknown".into(),
+                "driver_error"
+            } else {
+                "driver_status_unknown"
+            };
+            report.issues.push(BluetoothIssue {
+                id: id.into(),
                 name: Some(name.clone()),
                 state: None,
-                code: None,
-            }),
-            _ => {}
-        }
-        if is_bluetooth_peripheral_id(&instance_id) {
-            report.devices.push(BluetoothDeviceEntry {
-                name,
-                instance_id,
-                status: match problem_code {
-                    Some(0) => "OK".into(),
-                    Some(code) => format!("Error {code}"),
-                    None => "Unknown".into(),
-                },
-                connected: None,
-                battery_percent: None,
-                battery_state: None,
+                code,
             });
         }
     }
+    if is_bluetooth_peripheral_id(&instance_id) {
+        report.devices.push(BluetoothDeviceEntry {
+            name,
+            instance_id,
+            status: match problem_code {
+                Some(0) => "OK".into(),
+                Some(code) => format!("Error {code}"),
+                None => "Unknown".into(),
+            },
+            connected: None,
+            battery_percent: None,
+            battery_state: None,
+        });
+    }
+}
+
+fn finish_pnp(mut report: BluetoothReport) -> BluetoothReport {
     if report.adapter_devices.is_empty() {
         report.issues.push(BluetoothIssue {
             id: "no_radio".into(),
@@ -242,196 +310,132 @@ fn diagnose_pnp_native() -> Result<BluetoothReport, String> {
             code: None,
         });
     }
-    Ok(report)
+    report
 }
 
 fn diagnose_pnp_inner(wmi: &WMIConnection) -> Result<BluetoothReport, wmi::WMIError> {
     let mut report = BluetoothReport::default();
-
-    let pnp_query = "SELECT Name, PNPClass, ConfigManagerErrorCode, DeviceID FROM Win32_PnPEntity WHERE PNPClass='Bluetooth' AND Present=TRUE";
-    // 查询失败必须向上传递，让 diagnose() 进入 PowerShell 备用路径；
-    // 不能把权限错误吞成空列表，否则会误报“没有蓝牙适配器”。
-    let devices: Vec<PnPDevice> = wmi.raw_query(pnp_query).map_err(|error| {
-        logging::info(format!("Bluetooth WMI 失败阶段=PnP 设备查询: {error}"));
-        error
-    })?;
-
-    for dev in &devices {
-        if let (Some(name), Some(device_id)) = (&dev.name, &dev.device_id) {
-            if is_bluetooth_adapter_id(device_id) {
-                report.adapter_devices.push(name.clone());
-            }
-        }
-        match dev.error_code {
-            Some(code) if code != 0 => {
-                let name = dev.name.clone().unwrap_or_else(|| "Unknown".into());
-                report.error_devices.push(name.clone());
-                report.issues.push(BluetoothIssue {
-                    id: "driver_error".into(),
-                    name: Some(name),
-                    state: None,
-                    code: Some(code),
-                });
-            }
-            None => report.issues.push(BluetoothIssue {
-                id: "driver_status_unknown".into(),
-                name: dev.name.clone(),
-                state: None,
-                code: None,
-            }),
-            _ => {}
-        }
-        if let (Some(name), Some(device_id)) = (&dev.name, &dev.device_id) {
-            if is_bluetooth_peripheral_id(device_id) {
-                report.devices.push(BluetoothDeviceEntry {
-                    name: name.clone(),
-                    instance_id: device_id.clone(),
-                    status: match dev.error_code {
-                        Some(0) => "OK".into(),
-                        Some(code) => format!("Error {code}"),
-                        None => "Unknown".into(),
-                    },
-                    connected: None,
-                    battery_percent: None,
-                    battery_state: None,
-                });
-            }
-        }
+    let devices:Vec<PnPDevice> = wmi.raw_query(
+        "SELECT Name, ConfigManagerErrorCode, DeviceID FROM Win32_PnPEntity WHERE PNPClass='Bluetooth' AND Present=TRUE")?;
+    for dev in devices {
+        add_pnp_device(&mut report, dev.device_id, dev.name, dev.error_code);
     }
-    if report.adapter_devices.is_empty() {
-        report.issues.push(BluetoothIssue {
-            id: "no_radio".into(),
-            name: None,
-            state: None,
-            code: None,
-        });
+    Ok(finish_pnp(report))
+}
+
+fn cm_name(node: u32) -> Option<String> {
+    [
+        DEVPKEY_Device_FriendlyName,
+        DEVPKEY_Device_BusReportedDeviceDesc,
+        DEVPKEY_Device_DeviceDesc,
+    ]
+    .iter()
+    .find_map(|key| {
+        let mut kind = DEVPROPTYPE::default();
+        let mut size = 0;
+        if unsafe { CM_Get_DevNode_PropertyW(node, key, &mut kind, None, &mut size, 0) }
+            != CR_BUFFER_SMALL
+            || !(2..=65536).contains(&size)
+            || size % 2 != 0
+        {
+            return None;
+        }
+        let mut buffer = vec![0u16; size as usize / 2];
+        let result = unsafe {
+            CM_Get_DevNode_PropertyW(
+                node,
+                key,
+                &mut kind,
+                Some(buffer.as_mut_ptr().cast()),
+                &mut size,
+                0,
+            )
+        };
+        if result != CR_SUCCESS || kind != DEVPROP_TYPE_STRING || size % 2 != 0 {
+            return None;
+        }
+        let text = buffer.get(..size as usize / 2)?.strip_suffix(&[0])?;
+        String::from_utf16(text)
+            .ok()
+            .filter(|value| !value.trim().is_empty() && !value.contains('\0'))
+    })
+}
+
+fn cm_ids(list: &[u16]) -> Result<Vec<String>, String> {
+    let mut remaining = list;
+    let mut ids = Vec::new();
+    while remaining.first() != Some(&0) {
+        let length = remaining
+            .iter()
+            .position(|&value| value == 0)
+            .ok_or("Bluetooth CM list truncated")?;
+        let id = String::from_utf16(&remaining[..length])
+            .map_err(|_| "Bluetooth CM instance ID invalid")?;
+        ids.push(id);
+        remaining = &remaining[length + 1..];
     }
-    Ok(report)
+    Ok(ids)
+}
+
+// Independent of WMI and SetupAPI device sets. Both size and list queries use
+// the Bluetooth class plus PRESENT. These are current device nodes, not
+// evidence of a live Bluetooth connection.
+fn diagnose_pnp_cm() -> Result<BluetoothReport, String> {
+    const FLAGS: u32 = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
+    let filter = windows::core::w!("{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}");
+    'snapshot: for _ in 0..3 {
+        let mut length = 0;
+        let size = unsafe { CM_Get_Device_ID_List_SizeW(&mut length, filter, FLAGS) };
+        if size != CR_SUCCESS || length == 0 {
+            return Err(format!("Bluetooth CM list size failed: {}", size.0));
+        }
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(length as usize)
+            .map_err(|_| "Bluetooth CM list too large")?;
+        buffer.resize(length as usize, 0u16);
+        let result = unsafe { CM_Get_Device_ID_ListW(filter, &mut buffer, FLAGS) };
+        if result == CR_BUFFER_SMALL {
+            continue;
+        }
+        if result != CR_SUCCESS {
+            return Err(format!("Bluetooth CM list failed: {}", result.0));
+        }
+        let mut report = BluetoothReport::default();
+        for id in cm_ids(&buffer)? {
+            let mut node = 0;
+            let wide: Vec<_> = id.encode_utf16().chain([0]).collect();
+            let located = unsafe {
+                CM_Locate_DevNodeW(
+                    &mut node,
+                    windows::core::PCWSTR(wide.as_ptr()),
+                    CM_LOCATE_DEVNODE_NORMAL,
+                )
+            };
+            if located == CR_NO_SUCH_DEVNODE {
+                continue 'snapshot;
+            }
+            if located != CR_SUCCESS {
+                return Err(format!("Bluetooth CM locate failed: {}", located.0));
+            }
+            add_pnp_device(&mut report, id, cm_name(node), problem_code(node));
+        }
+        return Ok(finish_pnp(report));
+    }
+    Err("Bluetooth CM device list changed repeatedly".into())
 }
 
 pub fn invalidate_diagnostic_cache() {
-    if let Some(cache) = DIAGNOSE_CACHE.get() {
-        if let Ok(mut cache) = cache.lock() {
-            cache.finished_at = None;
-            cache.report = None;
-        }
-    }
+    // The notification thread must never wait for a slow PnP scan.
+    DEVICE_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
-fn diagnose_powershell() -> Result<BluetoothReport, String> {
-    let mut report = BluetoothReport::default();
-    let script = r#"
-$allDevices = @(Get-PnpDevice -Class Bluetooth -PresentOnly -ErrorAction Stop)
-$adapters = @($allDevices | Where-Object { ([string]$_.InstanceId) -match '^(USB|PCI|ACPI|ROOT)\\' })
-$svc = Get-Service -Name bthserv -ErrorAction Stop
-[pscustomobject]@{
-  radios = @($adapters | ForEach-Object { $_.FriendlyName } | Where-Object { $_ })
-  bthserv_state = if ($svc) { [string]$svc.Status } else { $null }
-  bthserv_start_mode = if ($svc) { [string]$svc.StartType } else { $null }
-  devices = @($allDevices | ForEach-Object {
-    $name = $_.FriendlyName
-    if (-not $name) { return }
-    $id = [string]$_.InstanceId
-    if ($id -notmatch '^(BTHLE|BTHENUM)\\DEV_') { return }
-    [pscustomobject]@{
-      name = $name
-      instance_id = $_.InstanceId
-      status = [string]$_.Status
-      problem = if ($null -eq $_.Problem) { $null } else { [uint32]$_.Problem }
+fn ensure_generation(generation: u64) -> Result<(), String> {
+    if generation == DEVICE_GENERATION.load(Ordering::Acquire) {
+        Ok(())
+    } else {
+        Err("Bluetooth device list changed during the scan".into())
     }
-  })
-  driver_issues = @($allDevices | Where-Object { $null -eq $_.Problem -or [uint32]$_.Problem -ne 0 } | ForEach-Object {
-    [pscustomobject]@{
-      name = $_.FriendlyName
-      problem = if ($null -eq $_.Problem) { $null } else { [uint32]$_.Problem }
-    }
-  })
-}
-"#;
-    let val = crate::utils::powershell::run_json(script)?;
-    if let Some(arr) = val.get("radios").and_then(|v| v.as_array()) {
-        for item in arr {
-            if let Some(name) = item.as_str() {
-                report.adapter_devices.push(name.to_string());
-            }
-        }
-    }
-    if report.adapter_devices.is_empty() {
-        report.issues.push(BluetoothIssue {
-            id: "no_radio".into(),
-            name: None,
-            state: None,
-            code: None,
-        });
-    }
-    report.bthserv_state = val
-        .get("bthserv_state")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    report.bthserv_start_mode = val
-        .get("bthserv_start_mode")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    apply_bthserv_issues(&mut report);
-    report.devices = val
-        .get("devices")
-        .map(|v| parse_device_entries(v.clone()))
-        .transpose()?
-        .unwrap_or_default();
-    if let Some(items) = val.get("driver_issues").and_then(|value| value.as_array()) {
-        for item in items {
-            let code = item.get("problem").and_then(|value| value.as_u64());
-            let name = item
-                .get("name")
-                .and_then(|value| value.as_str())
-                .map(str::to_string);
-            if let Some(code) = code.filter(|code| *code != 0) {
-                if let Some(name) = name.as_ref() {
-                    report.error_devices.push(name.clone());
-                }
-                report.issues.push(BluetoothIssue {
-                    id: "driver_error".into(),
-                    name,
-                    state: None,
-                    code: Some(code.min(u32::MAX as u64) as u32),
-                });
-            } else if code.is_none() {
-                report.issues.push(BluetoothIssue {
-                    id: "driver_status_unknown".into(),
-                    name,
-                    state: None,
-                    code: None,
-                });
-            }
-        }
-    }
-    Ok(report)
-}
-
-fn parse_device_entries(val: serde_json::Value) -> Result<Vec<BluetoothDeviceEntry>, String> {
-    let arr = match val {
-        serde_json::Value::Array(a) => a,
-        serde_json::Value::Object(_) => vec![val],
-        serde_json::Value::Null => vec![],
-        _ => return Err("蓝牙设备列表格式异常".into()),
-    };
-    Ok(arr
-        .into_iter()
-        .filter_map(|item| {
-            Some(BluetoothDeviceEntry {
-                name: item.get("name")?.as_str()?.to_string(),
-                instance_id: item.get("instance_id")?.as_str()?.to_string(),
-                status: item
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Unknown")
-                    .to_string(),
-                connected: None,
-                battery_percent: None,
-                battery_state: None,
-            })
-        })
-        .collect())
 }
 
 fn mark_live_state_pending(report: &mut BluetoothReport) {
@@ -444,52 +448,56 @@ fn mark_live_state_pending(report: &mut BluetoothReport) {
     }
 }
 
-struct BatteryRefreshGuard(&'static AtomicBool);
-
-impl Drop for BatteryRefreshGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-pub fn refresh_gatt_battery_levels() -> Result<Option<BluetoothReport>, String> {
-    if BATTERY_REFRESH_RUNNING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Ok(None);
-    }
-    let _guard = BatteryRefreshGuard(&BATTERY_REFRESH_RUNNING);
+pub fn diagnose_live() -> Result<BluetoothReport, String> {
+    let generation = DEVICE_GENERATION.load(Ordering::Acquire);
+    let limit = Duration::from_secs(settings::get().system_query_timeout_secs);
+    let deadline = Instant::now() + limit.saturating_sub(Duration::from_millis(150));
     let mut report = diagnose()?;
     let targets = report
         .devices
         .iter()
         .filter_map(|device| {
-            bluetooth_address(&device.instance_id)
-                .map(|address| (address, (device.name.clone(), device.instance_id.clone())))
+            live_target(&device.instance_id).map(|target| (target, &device.instance_id))
         })
-        .collect::<HashMap<_, _>>();
-    let live_results = std::thread::scope(|scope| {
-        let tasks = targets
-            .into_iter()
-            .map(|(address, (name, instance_id))| {
-                scope.spawn(move || {
-                    let result = read_live_bluetooth_state(&instance_id, &address);
-                    (address, name, result)
+        .collect::<HashMap<_, _>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let mut live_results = HashMap::new();
+    // Bound simultaneous WinRT/GATT requests even with many paired devices.
+    let mut batches = targets.chunks(4);
+    while let Some(batch) = batches.next() {
+        ensure_generation(generation)?;
+        let now = Instant::now();
+        if now >= deadline {
+            logging::warn("Bluetooth live scan reached its deadline");
+            break;
+        }
+        let batch_deadline = now + (deadline - now) / (1 + batches.len() as u32);
+        std::thread::scope(|scope| {
+            let tasks = batch
+                .iter()
+                .map(|(key, instance_id)| {
+                    let task = scope.spawn(move || {
+                        read_live_bluetooth_state(instance_id, &key.1, batch_deadline)
+                    });
+                    (key, task)
                 })
-            })
-            .collect::<Vec<_>>();
-        tasks
-            .into_iter()
-            .filter_map(|task| task.join().ok())
-            .map(|(address, name, result)| (address, (name, result)))
-            .collect::<HashMap<_, _>>()
-    });
+                .collect::<Vec<_>>();
+            for (key, task) in tasks {
+                let result = task
+                    .join()
+                    .unwrap_or_else(|_| Err("WinRT task terminated".into()));
+                live_results.insert(key.clone(), result);
+            }
+        });
+    }
+    ensure_generation(generation)?;
     for device in &mut report.devices {
-        let Some(address) = bluetooth_address(&device.instance_id) else {
+        let Some(target) = live_target(&device.instance_id) else {
             continue;
         };
-        let Some((name, result)) = live_results.get(&address) else {
+        let name = &device.name;
+        let Some(result) = live_results.get(&target) else {
             device.battery_state = Some("unavailable".into());
             continue;
         };
@@ -520,22 +528,22 @@ pub fn refresh_gatt_battery_levels() -> Result<Option<BluetoothReport>, String> 
             }
         }
     }
-    Ok(Some(report))
+    Ok(report)
 }
 
-struct WinRtApartment(bool);
+struct WinRtApartment;
 
 impl WinRtApartment {
-    fn initialize() -> Self {
-        Self(unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok())
+    fn initialize() -> Result<Self, String> {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
+            .map_err(|e| format!("WinRT initialization failed: {e}"))?;
+        Ok(Self)
     }
 }
 
 impl Drop for WinRtApartment {
     fn drop(&mut self) {
-        if self.0 {
-            unsafe { RoUninitialize() };
-        }
+        unsafe { RoUninitialize() };
     }
 }
 
@@ -544,146 +552,240 @@ struct LiveBluetoothState {
     battery: Result<Option<u8>, String>,
 }
 
+// Keep the timeout inside the worker: timing out only the outer IPC call
+// would leave all later scans waiting for the same stalled WinRT operation.
+fn await_read<T>(
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    mut poll: impl FnMut() -> Result<Option<T>, String>,
+    mut sleep: impl FnMut(Duration),
+    cancel: impl FnOnce(),
+) -> Result<T, String> {
+    loop {
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            cancel();
+            return Err("Bluetooth request timed out".into());
+        }
+        match poll() {
+            Ok(Some(result)) if now() < deadline => return Ok(result),
+            Ok(Some(_)) => return Err("Bluetooth response arrived after deadline".into()),
+            Ok(None) => sleep(remaining.min(Duration::from_millis(15))),
+            Err(error) => {
+                cancel();
+                return Err(error);
+            }
+        }
+    }
+}
+
+// The projected IAsyncOperation types vary per call. Infer each from its
+// request. WinRT AsyncStatus: 0 started, 1 completed, 2 cancelled, 3 error.
+macro_rules! live_read {
+    ($deadline:expr, $request:expr, $stage:literal) => {{
+        if Instant::now() >= $deadline {
+            return Err(format!("{} deadline expired", $stage));
+        }
+        let op = $request.map_err(|e| format!("{} request failed: {e}", $stage))?;
+        await_read(
+            $deadline,
+            Instant::now,
+            || match op
+                .Status()
+                .map_err(|e| format!("{} status failed: {e}", $stage))?
+                .0
+            {
+                0 => Ok(None),
+                1 => op
+                    .GetResults()
+                    .map(Some)
+                    .map_err(|e| format!("{} failed: {e}", $stage)),
+                3 => Err(format!("{} error: {:?}", $stage, op.ErrorCode())),
+                code => Err(format!("{} stopped: {code}", $stage)),
+            },
+            std::thread::sleep,
+            || {
+                let _ = op.Cancel();
+            },
+        )?
+    }};
+}
+
+fn connected(status: BluetoothConnectionStatus) -> Result<bool, String> {
+    match status {
+        BluetoothConnectionStatus::Connected => Ok(true),
+        BluetoothConnectionStatus::Disconnected => Ok(false),
+        other => Err(format!("unknown Bluetooth connection state: {}", other.0)),
+    }
+}
+
 fn read_live_bluetooth_state(
     instance_id: &str,
     address: &str,
+    deadline: Instant,
 ) -> Result<LiveBluetoothState, String> {
     let address_value = u64::from_str_radix(address, 16)
         .map_err(|error| format!("invalid Bluetooth address: {error}"))?;
-    let _apartment = WinRtApartment::initialize();
+    let _apartment = WinRtApartment::initialize()?;
     if !instance_id.to_ascii_uppercase().starts_with("BTHLE\\") {
-        let device = BluetoothDevice::FromBluetoothAddressAsync(address_value)
-            .map_err(|error| format!("open classic device request failed: {error}"))?
-            .join()
-            .map_err(|error| format!("open classic device failed: {error}"))?;
-        let connected = device
+        let device = live_read!(
+            deadline,
+            BluetoothDevice::FromBluetoothAddressAsync(address_value),
+            "open classic device"
+        );
+        let status = device
             .ConnectionStatus()
-            .map_err(|error| format!("classic connection status failed: {error}"))?
-            == BluetoothConnectionStatus::Connected;
+            .map_err(|e| format!("classic connection status failed: {e}"))?;
         return Ok(LiveBluetoothState {
-            connected,
+            connected: connected(status)?,
             battery: Ok(None),
         });
     }
-    let device = BluetoothLEDevice::FromBluetoothAddressAsync(address_value)
-        .map_err(|error| format!("open device request failed: {error}"))?
-        .join()
-        .map_err(|error| format!("open device failed: {error}"))?;
-    let connected = device
-        .ConnectionStatus()
-        .map_err(|error| format!("connection status failed: {error}"))?
-        == BluetoothConnectionStatus::Connected;
-    if !connected {
+    let device = live_read!(
+        deadline,
+        BluetoothLEDevice::FromBluetoothAddressAsync(address_value),
+        "open BLE device"
+    );
+    read_ble_state(
+        || {
+            device
+                .ConnectionStatus()
+                .map_err(|e| format!("BLE connection status failed: {e}"))
+        },
+        || read_gatt_battery_level(&device, deadline),
+    )
+}
+
+fn read_ble_state(
+    mut connection: impl FnMut() -> Result<BluetoothConnectionStatus, String>,
+    battery: impl FnOnce() -> Result<Option<u8>, String>,
+) -> Result<LiveBluetoothState, String> {
+    if !connected(connection()?)? {
         return Ok(LiveBluetoothState {
             connected: false,
             battery: Ok(None),
         });
     }
-    let battery = read_gatt_battery_level(&device);
-    Ok(LiveBluetoothState { connected, battery })
+    let reading = battery();
+    // An earbud can leave range while service discovery is in progress.
+    let connected = connected(connection()?)?;
+    Ok(LiveBluetoothState {
+        connected,
+        battery: if connected { reading } else { Ok(None) },
+    })
 }
 
-fn read_gatt_battery_level(device: &BluetoothLEDevice) -> Result<Option<u8>, String> {
-    let service_uuid = GattServiceUuids::Battery()
-        .map_err(|error| format!("battery service UUID unavailable: {error}"))?;
-    let services_result = device
-        .GetGattServicesForUuidWithCacheModeAsync(service_uuid, BluetoothCacheMode::Uncached)
-        .map_err(|error| format!("battery service request failed: {error}"))?
-        .join()
-        .map_err(|error| format!("battery service query failed: {error}"))?;
-    if services_result
-        .Status()
-        .map_err(|error| format!("battery service status failed: {error}"))?
-        != GattCommunicationStatus::Success
-    {
-        return Ok(None);
+fn gatt_success(status: GattCommunicationStatus) -> Result<(), String> {
+    if status != GattCommunicationStatus::Success {
+        return Err(format!("GATT communication failed: {}", status.0));
     }
+    Ok(())
+}
 
-    let characteristic_uuid = GattCharacteristicUuids::BatteryLevel()
-        .map_err(|error| format!("battery characteristic UUID unavailable: {error}"))?;
-    let services = services_result
-        .Services()
-        .map_err(|error| format!("battery services unavailable: {error}"))?;
-    for index in 0..services
-        .Size()
-        .map_err(|error| format!("battery service count unavailable: {error}"))?
-    {
-        let service = services
-            .GetAt(index)
-            .map_err(|error| format!("battery service unavailable: {error}"))?;
-        let characteristics_result = service
-            .GetCharacteristicsForUuidWithCacheModeAsync(
-                characteristic_uuid,
-                BluetoothCacheMode::Uncached,
-            )
-            .map_err(|error| format!("battery characteristic request failed: {error}"))?
-            .join()
-            .map_err(|error| format!("battery characteristic query failed: {error}"))?;
-        if characteristics_result
-            .Status()
-            .map_err(|error| format!("battery characteristic status failed: {error}"))?
-            != GattCommunicationStatus::Success
-        {
-            continue;
+fn first_battery(
+    count: u32,
+    mut read: impl FnMut(u32) -> Result<Option<u8>, String>,
+) -> Result<Option<u8>, String> {
+    let mut error = None;
+    for index in 0..count {
+        match read(index) {
+            Ok(Some(value)) => return Ok(Some(value)),
+            Ok(None) => {}
+            Err(reason) => {
+                error.get_or_insert(reason);
+            }
         }
+    }
+    error.map_or(Ok(None), Err)
+}
+
+fn battery_value(
+    length: u32,
+    read: impl FnOnce() -> Result<u8, String>,
+) -> Result<Option<u8>, String> {
+    if length != 1 {
+        return Err(format!("invalid battery level length: {length}"));
+    }
+    let value = read()?;
+    if value > 100 {
+        return Err(format!("invalid battery percentage: {value}"));
+    }
+    Ok(Some(value))
+}
+
+fn read_gatt_battery_level(
+    device: &BluetoothLEDevice,
+    deadline: Instant,
+) -> Result<Option<u8>, String> {
+    let service_uuid = GattServiceUuids::Battery()
+        .map_err(|e| format!("battery service UUID unavailable: {e}"))?;
+    let services_result = live_read!(
+        deadline,
+        device.GetGattServicesForUuidWithCacheModeAsync(service_uuid, BluetoothCacheMode::Uncached),
+        "battery service"
+    );
+    gatt_success(services_result.Status().map_err(|e| e.to_string())?)?;
+    let services = services_result.Services().map_err(|e| e.to_string())?;
+    let characteristic_uuid = GattCharacteristicUuids::BatteryLevel()
+        .map_err(|e| format!("battery characteristic UUID unavailable: {e}"))?;
+    first_battery(services.Size().map_err(|e| e.to_string())?, |index| {
+        let service = services.GetAt(index).map_err(|e| e.to_string())?;
+        let characteristics_result = live_read!(
+            deadline,
+            service.GetCharacteristicsForUuidWithCacheModeAsync(
+                characteristic_uuid,
+                BluetoothCacheMode::Uncached
+            ),
+            "battery characteristic"
+        );
+        gatt_success(characteristics_result.Status().map_err(|e| e.to_string())?)?;
         let characteristics = characteristics_result
             .Characteristics()
-            .map_err(|error| format!("battery characteristics unavailable: {error}"))?;
-        for characteristic_index in 0..characteristics
-            .Size()
-            .map_err(|error| format!("battery characteristic count unavailable: {error}"))?
-        {
-            let characteristic = characteristics
-                .GetAt(characteristic_index)
-                .map_err(|error| format!("battery characteristic unavailable: {error}"))?;
-            let read_result = characteristic
-                .ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)
-                .map_err(|error| format!("battery read request failed: {error}"))?
-                .join()
-                .map_err(|error| format!("battery read failed: {error}"))?;
-            if read_result
-                .Status()
-                .map_err(|error| format!("battery read status failed: {error}"))?
-                != GattCommunicationStatus::Success
-            {
-                continue;
-            }
-            let buffer = read_result
-                .Value()
-                .map_err(|error| format!("battery value unavailable: {error}"))?;
-            if buffer
-                .Length()
-                .map_err(|error| format!("battery value length unavailable: {error}"))?
-                == 0
-            {
-                continue;
-            }
-            let reader = DataReader::FromBuffer(&buffer)
-                .map_err(|error| format!("battery value reader failed: {error}"))?;
-            let percent = reader
-                .ReadByte()
-                .map_err(|error| format!("battery value read failed: {error}"))?;
-            if percent <= 100 {
-                return Ok(Some(percent));
-            }
-        }
-    }
-    Ok(None)
+            .map_err(|e| e.to_string())?;
+        first_battery(
+            characteristics.Size().map_err(|e| e.to_string())?,
+            |index| {
+                let characteristic = characteristics.GetAt(index).map_err(|e| e.to_string())?;
+                let result = live_read!(
+                    deadline,
+                    characteristic.ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached),
+                    "battery read"
+                );
+                gatt_success(result.Status().map_err(|e| e.to_string())?)?;
+                let buffer = result.Value().map_err(|e| e.to_string())?;
+                battery_value(buffer.Length().map_err(|e| e.to_string())?, || {
+                    DataReader::FromBuffer(&buffer)
+                        .and_then(|r| r.ReadByte())
+                        .map_err(|e| e.to_string())
+                })
+            },
+        )
+    })
+}
+
+// Dual-mode devices can use one address for two independent connections.
+fn live_target(instance_id: &str) -> Option<(bool, String)> {
+    let address = bluetooth_address(instance_id)?;
+    let low_energy = instance_id.to_ascii_uppercase().starts_with("BTHLE\\");
+    Some((low_energy, address))
 }
 
 fn bluetooth_address(instance_id: &str) -> Option<String> {
     let upper = instance_id.to_ascii_uppercase();
-    let tail = upper.split("DEV_").nth(1)?;
-    let address = tail.get(..12)?;
-    address
-        .chars()
-        .all(|character| character.is_ascii_hexdigit())
+    let mut parts = upper.split('\\');
+    if !matches!(parts.next(), Some("BTHLE" | "BTHENUM")) {
+        return None;
+    }
+    let address = parts.next()?.strip_prefix("DEV_")?;
+    (address.len() == 12
+        && address.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && address != "000000000000"
+        && address != "FFFFFFFFFFFF")
         .then(|| address.to_string())
 }
 
-fn apply_bthserv_issues(report: &mut BluetoothReport) {
-    let has_service = report.bthserv_state.is_some() || report.bthserv_start_mode.is_some();
-    if !has_service {
+fn apply_bthserv_issues(report: &mut BluetoothReport, missing: bool) {
+    if missing {
         report.issues.push(BluetoothIssue {
             id: "bthserv_missing".into(),
             name: None,
@@ -693,14 +795,16 @@ fn apply_bthserv_issues(report: &mut BluetoothReport) {
         return;
     }
     match report.bthserv_state.as_deref() {
-        Some("Running") => {}
-        Some(state) => report.issues.push(BluetoothIssue {
-            id: "bthserv_not_running".into(),
-            name: None,
-            state: Some(state.to_string()),
-            code: None,
-        }),
-        None => report.issues.push(BluetoothIssue {
+        Some("Running") if known(&report.bthserv_start_mode) => {}
+        Some(state) if known(&report.bthserv_state) && state != "Running" => {
+            report.issues.push(BluetoothIssue {
+                id: "bthserv_not_running".into(),
+                name: None,
+                state: Some(state.to_string()),
+                code: None,
+            })
+        }
+        _ => report.issues.push(BluetoothIssue {
             id: "bthserv_status_unknown".into(),
             name: None,
             state: None,
@@ -748,10 +852,7 @@ fn validate_bluetooth_peripheral_id(instance_id: &str) -> Result<(), String> {
 /// refuse the operation if the target disappeared or belongs to another class.
 fn validate_present_bluetooth_peripheral(instance_id: &str) -> Result<(), String> {
     validate_bluetooth_peripheral_id(instance_id)?;
-    let report = diagnose_pnp_native().or_else(|native_error| {
-        wmi_runner::run(diagnose_pnp_inner)
-            .map_err(|wmi_error| format!("native SetupAPI={native_error}; WMI={wmi_error}"))
-    })?;
+    let report = diagnose_pnp()?;
     if report
         .devices
         .iter()
@@ -769,10 +870,7 @@ fn validate_present_bluetooth_peripheral(instance_id: &str) -> Result<(), String
 fn read_present_bluetooth_peripheral(
     instance_id: &str,
 ) -> Result<Option<BluetoothDeviceEntry>, String> {
-    let report = diagnose_pnp_native().or_else(|native_error| {
-        wmi_runner::run(diagnose_pnp_inner)
-            .map_err(|wmi_error| format!("native SetupAPI={native_error}; WMI={wmi_error}"))
-    })?;
+    let report = diagnose_pnp()?;
     Ok(report
         .devices
         .into_iter()
@@ -783,49 +881,75 @@ fn wait_for_bluetooth_peripheral_state(
     instance_id: &str,
     should_be_present: bool,
 ) -> Result<Option<BluetoothDeviceEntry>, String> {
-    let mut last_device = None;
+    verify_peripheral_state(
+        should_be_present,
+        || read_present_bluetooth_peripheral(instance_id),
+        || std::thread::sleep(Duration::from_millis(150)),
+    )
+}
+
+fn verify_peripheral_state(
+    should_be_present: bool,
+    mut read: impl FnMut() -> Result<Option<BluetoothDeviceEntry>, String>,
+    mut wait: impl FnMut(),
+) -> Result<Option<BluetoothDeviceEntry>, String> {
+    let mut previous_match = false;
     for attempt in 0..12 {
-        let current = read_present_bluetooth_peripheral(instance_id)?;
-        if current.is_some() == should_be_present {
+        let current = read()?;
+        let matches = if should_be_present {
+            current.as_ref().is_some_and(|item| item.status == "OK")
+        } else {
+            current.is_none()
+        };
+        if matches && previous_match {
             return Ok(current);
         }
-        last_device = current;
+        previous_match = matches;
         if attempt < 11 {
-            std::thread::sleep(Duration::from_millis(150));
+            wait();
+        } else if !matches {
+            return Ok(current);
         }
     }
-    Ok(last_device)
+    Err("Bluetooth device state did not stabilize. Scan again.".into())
 }
 
 pub fn remove_device(instance_id: &str) -> Result<(), String> {
+    let _guard = crate::devices::begin_device_change()?;
     validate_present_bluetooth_peripheral(instance_id)?;
-    let output = std::process::Command::new("pnputil")
-        .hide_window()
-        .args(["/remove-device", instance_id, "/force"])
-        .output()
-        .map_err(|e| format!("pnputil 失败: {e}"))?;
+    let output = crate::devices::run_pnputil(&["/remove-device", instance_id]);
+    invalidate_diagnostic_cache();
+    let output = output?;
     if output.status.success() {
-        invalidate_diagnostic_cache();
         if wait_for_bluetooth_peripheral_state(instance_id, false)?.is_none() {
             Ok(())
         } else {
             Err("bluetooth_remove:verification_failed: Windows reported success, but the device is still present.".into())
         }
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Err(if stderr.is_empty() { stdout } else { stderr })
+        Err(format!(
+            "Bluetooth removal failed ({}): {}",
+            output.status,
+            crate::devices::command_details(&output)
+        ))
     }
 }
 
 pub fn reconnect_device(instance_id: &str) -> Result<(), String> {
+    let _guard = crate::devices::begin_device_change()?;
     validate_present_bluetooth_peripheral(instance_id)?;
-    let id = instance_id.replace('\'', "''");
-    let script = format!(
-        "$ErrorActionPreference='Stop'; Disable-PnpDevice -InstanceId '{id}' -Confirm:$false -ErrorAction Stop; Start-Sleep -Milliseconds 500; Enable-PnpDevice -InstanceId '{id}' -Confirm:$false -ErrorAction Stop"
-    );
-    crate::utils::powershell::run_void(&script)?;
+    // A single restart avoids leaving the peripheral disabled if the second
+    // half of a disable/enable script fails or times out.
+    let output = crate::devices::run_pnputil(&["/restart-device", instance_id]);
     invalidate_diagnostic_cache();
+    let output = output?;
+    if !output.status.success() {
+        return Err(format!(
+            "Bluetooth restart failed ({}): {}",
+            output.status,
+            crate::devices::command_details(&output)
+        ));
+    }
     match wait_for_bluetooth_peripheral_state(instance_id, true)? {
         Some(device) if device.status == "OK" => Ok(()),
         Some(device) => Err(format!(
@@ -884,6 +1008,7 @@ fn emit_status_event(app: &AppHandle, report: &BluetoothReport) {
     }
 
     let event = BluetoothStatusEvent {
+        instance_actions: crate::devices::instance_actions_supported(),
         timestamp: Local::now().to_rfc3339(),
         healthy,
         bthserv_state: report.bthserv_state.clone(),
@@ -921,6 +1046,205 @@ mod tests {
     use super::*;
 
     #[test]
+    fn winrt_pending_error_and_late_results_stop_at_the_shared_deadline() {
+        use std::cell::Cell;
+        let now = Cell::new(Instant::now());
+        let deadline = now.get() + Duration::from_millis(31);
+        let mut polls = 0;
+        let mut cancelled = false;
+        let timeout = await_read(
+            deadline,
+            || now.get(),
+            || {
+                polls += 1;
+                Ok(None::<u8>)
+            },
+            |delay| now.set(now.get() + delay),
+            || cancelled = true,
+        );
+        assert_eq!(polls, 3);
+        assert!(timeout.is_err() && cancelled);
+        assert_eq!(now.get(), deadline);
+        let later = deadline + Duration::from_secs(1);
+        let mut result = [None, Some(87)].into_iter();
+        assert_eq!(
+            await_read(
+                later,
+                || now.get(),
+                || Ok(result.next().unwrap()),
+                |d| now.set(now.get() + d),
+                || panic!()
+            ),
+            Ok(87)
+        );
+        assert!(await_read(
+            later,
+            || now.get(),
+            || {
+                now.set(later);
+                Ok(Some(50))
+            },
+            |_| panic!(),
+            || panic!()
+        )
+        .is_err());
+        let mut cancelled = false;
+        let denied = await_read::<u8>(
+            later,
+            || deadline,
+            || Err("access denied".into()),
+            |_| panic!(),
+            || cancelled = true,
+        );
+        assert!(denied.is_err() && cancelled);
+    }
+
+    #[test]
+    fn disconnect_or_unknown_state_during_gatt_cannot_publish_a_live_battery() {
+        let yes = BluetoothConnectionStatus::Connected;
+        let no = BluetoothConnectionStatus::Disconnected;
+        let mut replies = [yes, no].into_iter();
+        let disconnected = read_ble_state(|| Ok(replies.next().unwrap()), || Ok(Some(81))).unwrap();
+        assert!(!disconnected.connected && disconnected.battery == Ok(None));
+        assert!(!read_ble_state(|| Ok(no), || panic!()).unwrap().connected);
+        assert!(read_ble_state(|| Ok(BluetoothConnectionStatus(9)), || panic!()).is_err());
+        let denied = read_ble_state(|| Ok(yes), || Err("denied".into())).unwrap();
+        assert!(denied.connected && denied.battery.is_err());
+    }
+
+    #[test]
+    fn gatt_absence_protocol_error_invalid_value_and_secondary_service_are_distinct() {
+        assert_eq!(first_battery(0, |_| panic!()), Ok(None));
+        for code in [1, 2, 3, 4] {
+            assert!(gatt_success(GattCommunicationStatus(code)).is_err());
+        }
+        for length in [0, 2, 512] {
+            assert!(battery_value(length, || panic!()).is_err());
+        }
+        assert!(first_battery(1, |_| battery_value(1, || Ok(255))).is_err());
+        for level in [0, 50, 100] {
+            assert_eq!(
+                first_battery(2, |index| match index {
+                    0 => Err("denied".into()),
+                    _ => battery_value(1, || Ok(level)),
+                }),
+                Ok(Some(level))
+            );
+        }
+    }
+
+    #[test]
+    fn transient_pnp_absence_or_zero_code_is_not_proof_of_a_bluetooth_change() {
+        let entry = || BluetoothDeviceEntry {
+            instance_id: "id".into(),
+            name: "headphones".into(),
+            status: "OK".into(),
+            connected: None,
+            battery_percent: None,
+            battery_state: None,
+        };
+        let mut samples = [None, Some(entry()), None, None].into_iter();
+        assert!(
+            verify_peripheral_state(false, || Ok(samples.next().unwrap()), || {})
+                .unwrap()
+                .is_none()
+        );
+        assert!(samples.next().is_none());
+        let mut replies = [None, Some(entry())].into_iter().cycle();
+        assert!(verify_peripheral_state(true, || Ok(replies.next().unwrap()), || {}).is_err());
+        assert!(
+            verify_peripheral_state(false, || Err("permission denied".into()), || panic!())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cm_list_distinguishes_empty_present_and_truncated_snapshots() {
+        let ids: Vec<_> = "USB\\A\0BTHENUM\\DEV_123\0\0".encode_utf16().collect();
+        assert_eq!(cm_ids(&ids).unwrap(), [r"USB\A", r"BTHENUM\DEV_123"]);
+        assert!(cm_ids(&[0]).unwrap().is_empty());
+        assert!(cm_ids(&ids[..ids.len() - 1]).is_err());
+        assert!(cm_ids(&[0xd800, 0, 0]).is_err());
+        assert!(cm_ids(&[]).is_err());
+    }
+
+    #[test]
+    fn device_evidence_never_implies_a_live_connection() {
+        let mut report = BluetoothReport::default();
+        for (id, code) in [
+            (r"USB\A", Some(0)),
+            (r"BTHENUM\DEV_1", None),
+            (r"BTHLE\DEV_2", Some(0)),
+            (r"BTH\CHILD", Some(43)),
+        ] {
+            add_pnp_device(&mut report, id.into(), Some("Test".into()), code);
+        }
+        let report = finish_pnp(report);
+        assert_eq!(report.adapter_devices, ["Test"]);
+        assert_eq!(report.error_devices, ["Test"]);
+        assert_eq!(report.issues.len(), 2);
+        assert_eq!(report.issues[0].id, "driver_status_unknown");
+        assert_eq!(report.issues[1].code, Some(43));
+        assert_eq!(report.devices.len(), 2);
+        assert_eq!(report.devices[0].status, "Unknown");
+        assert_eq!(report.devices[1].status, "OK");
+        assert!(report
+            .devices
+            .iter()
+            .all(|d| d.connected.is_none() && d.battery_percent.is_none()));
+    }
+
+    #[test]
+    fn service_absence_and_partial_status_are_distinct() {
+        let mut report = BluetoothReport::default();
+        apply_bthserv_issues(&mut report, false);
+        assert_eq!(report.issues[0].id, "bthserv_status_unknown");
+        report.issues.clear();
+        assert!(!merge_service_evidence(
+            &mut report,
+            Some("Running".into()),
+            None
+        ));
+        apply_bthserv_issues(&mut report, false);
+        assert_eq!(report.issues[0].id, "bthserv_status_unknown");
+        report.issues.clear();
+        assert!(!merge_service_evidence(
+            &mut report,
+            None,
+            Some("Disabled".into())
+        ));
+        assert_eq!(report.bthserv_state.as_deref(), Some("Running"));
+        apply_bthserv_issues(&mut report, false);
+        assert_eq!(report.issues[0].id, "bthserv_disabled");
+        report.issues.clear();
+        let missing = merge_service_evidence(&mut report, None, None);
+        assert!(missing);
+        apply_bthserv_issues(&mut report, missing);
+        assert_eq!(report.issues[0].id, "bthserv_missing");
+    }
+
+    #[test]
+    #[ignore = "read-only Bluetooth class and service queries on Windows"]
+    fn remaining_native_read_only_smoke() {
+        let setup = diagnose_pnp_native().unwrap();
+        let cm = diagnose_pnp_cm().unwrap();
+        let ids = |report: &BluetoothReport| {
+            let mut values: Vec<_> = report
+                .devices
+                .iter()
+                .map(|d| d.instance_id.to_ascii_uppercase())
+                .collect();
+            values.sort();
+            values
+        };
+        assert!(ids(&setup) == ids(&cm));
+        assert_eq!(setup.adapter_devices.len(), cm.adapter_devices.len());
+        let (state, mode) = services::query_service_parts(BLUETOOTH[0].name).unwrap();
+        eprintln!("smoke: Bluetooth SetupAPI/CM agree, adapters={}, peripherals={}, SCM status={}, config={}",
+            cm.adapter_devices.len(),cm.devices.len(),state.is_some(),mode.is_some());
+    }
+
+    #[test]
     fn distinguishes_adapter_from_bluetooth_children() {
         assert!(is_bluetooth_adapter_id(
             r"USB\VID_0489&PID_E13A&MI_00\B&26E6BFF2&0&0000"
@@ -946,11 +1270,23 @@ mod tests {
 
     #[test]
     fn extracts_bluetooth_address_for_battery_matching() {
+        assert_ne!(
+            live_target(r"BTHLE\DEV_D92825265D4F\1"),
+            live_target(r"BTHENUM\DEV_D92825265D4F\2")
+        );
         assert_eq!(
             bluetooth_address(r"BTHLE\DEV_D92825265D4F\D&B66BFB4&0&D92825265D4F"),
             Some("D92825265D4F".into())
         );
         assert_eq!(bluetooth_address(r"USB\VID_0489&PID_E13A"), None);
+        for id in [
+            r"BTHLE\DEV_000000000000\1",
+            r"BTHENUM\DEV_FFFFFFFFFFFF\2",
+            r"BTHLE\DEV_0123456789ABC\3",
+            r"USB\DEV_0123456789AB\4",
+        ] {
+            assert!(live_target(id).is_none());
+        }
     }
 
     #[test]

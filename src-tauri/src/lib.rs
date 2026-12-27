@@ -32,8 +32,12 @@ const BACKGROUND_LAUNCH_ARG: &str = "--background";
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if usb_storage::run_safe_dismount_helper_if_requested() {
-        return;
+    #[cfg(feature = "audio-switch-compat")]
+    if let Some(code) = audio::run_switch_worker() {
+        std::process::exit(code);
+    }
+    if let Some(code) = usb_storage::run_safe_dismount_helper_if_requested() {
+        std::process::exit(code);
     }
     if let Err(e) = run_inner() {
         eprintln!("ZeroTick 致命错误: {e}");
@@ -114,6 +118,7 @@ fn run_inner() -> Result<(), Box<dyn std::error::Error>> {
         .invoke_handler(tauri::generate_handler![
             commands::full_scan,
             commands::check_bluetooth,
+            commands::check_bluetooth_live,
             commands::bluetooth_remove_device,
             commands::bluetooth_reconnect_device,
             commands::repair_bluetooth,
@@ -124,9 +129,12 @@ fn run_inner() -> Result<(), Box<dyn std::error::Error>> {
             commands::network_reset_stack,
             commands::repair_network,
             commands::diagnose_audio,
+            commands::open_sound_settings,
+            commands::open_bluetooth_settings,
             commands::set_default_audio_device,
             commands::set_audio_mode,
             commands::set_audio_volume,
+            commands::step_audio_volume,
             commands::set_audio_mute,
             commands::repair_audio,
             commands::diagnose_usb,

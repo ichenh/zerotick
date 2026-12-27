@@ -1,11 +1,22 @@
 import en from "./locales/en.js";
-import { assembleOptionalBundles } from "./locales/assemble.js";
+import { assembleLocaleBundle } from "./locales/assemble.js?lazy";
 import { ALL_LANGUAGE_OPTIONS } from "./locales/catalog.js";
 
-export const bundles = {
-  en,
-  ...assembleOptionalBundles(),
-};
+const bundles = new Map([["en", Promise.resolve(en)]]);
+const definitions = new Map(ALL_LANGUAGE_OPTIONS.map((definition) => [definition.code, definition]));
+
+export async function loadLocaleBundle(code) {
+  const definition = definitions.get(code);
+  if (!definition) throw new Error(`Unknown locale: ${code}`);
+  if (!bundles.has(code)) {
+    const load = Promise.resolve(assembleLocaleBundle(definition)).catch((error) => {
+      bundles.delete(code);
+      throw error;
+    });
+    bundles.set(code, load);
+  }
+  return bundles.get(code);
+}
 
 const LEGACY_KEY_ALIASES = {
   "toolkit.ok": "diag.bluetooth.ok",
@@ -21,11 +32,12 @@ export const LOCALE_OPTIONS = ALL_LANGUAGE_OPTIONS;
 export const LANGUAGE_CATALOG = ALL_LANGUAGE_OPTIONS;
 
 export function isLocaleInstalled(code) {
-  return Boolean(bundles[code]);
+  return definitions.has(code);
 }
 
-let currentLocale = "zh-CN";
-let dict = bundles["zh-CN"] ?? en;
+let currentLocale = "en";
+let dict = en;
+let localeRequest = 0;
 
 function getPath(obj, path) {
   return path.split(".").reduce((o, k) => (o && o[k] !== undefined ? o[k] : undefined), obj);
@@ -39,9 +51,7 @@ function interpolate(str, params) {
 }
 
 export function normalizeLocale(code) {
-  const supported = matchSupportedLocale(code);
-  if (bundles[supported]) return supported;
-  return "en";
+  return matchSupportedLocale(code);
 }
 
 export function matchSupportedLocale(code) {
@@ -101,13 +111,16 @@ export function fillLocaleSelect(select) {
     option.textContent = locale.label;
     select.append(option);
   }
-  select.value = bundles[prev] ? prev : currentLocale;
+  select.value = isLocaleInstalled(prev) ? prev : currentLocale;
 }
 
-export function setLocale(code) {
+export async function setLocale(code) {
+  const request = ++localeRequest;
   const normalized = normalizeLocale(code);
-  currentLocale = bundles[normalized] ? normalized : "en";
-  dict = bundles[currentLocale] ?? en;
+  const bundle = await loadLocaleBundle(normalized);
+  if (request !== localeRequest) return null;
+  currentLocale = normalized;
+  dict = bundle;
   const dir = dict.meta?.dir === "rtl" ? "rtl" : "ltr";
   document.documentElement.lang = currentLocale;
   document.documentElement.dir = dir;

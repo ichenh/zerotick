@@ -21,10 +21,11 @@ use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostQuitMessage,
-    RegisterClassW, RegisterDeviceNotificationW, TranslateMessage, UnregisterClassW, CS_HREDRAW,
-    CS_VREDRAW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE,
-    DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W, DEV_BROADCAST_HDR, HWND_MESSAGE,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_DEVICECHANGE, WNDCLASSW,
+    RegisterClassW, RegisterDeviceNotificationW, TranslateMessage, UnregisterClassW,
+    UnregisterDeviceNotification, CS_HREDRAW, CS_VREDRAW, DBT_DEVICEARRIVAL,
+    DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE,
+    DEV_BROADCAST_DEVICEINTERFACE_W, DEV_BROADCAST_HDR, HDEVNOTIFY, HWND_MESSAGE, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_DESTROY, WM_DEVICECHANGE, WNDCLASSW,
 };
 
 const CLASS_NAME: PCWSTR = windows::core::w!("ZeroTickDeviceMonitor");
@@ -43,12 +44,22 @@ impl DisconnectTracker {
         }
     }
 
-    fn record_disconnect(&mut self, path: &str) {
-        self.pending.insert(path.to_string(), Instant::now());
+    fn record_disconnect(&mut self, path: &str, now: Instant) {
+        // Retain ordinary reconnect durations but don't keep unplugged devices forever.
+        self.pending
+            .retain(|_, when| now.saturating_duration_since(*when) < Self::RETENTION);
+        // Case and duplicate notifications must not shorten the interval
+        // and turn a long disconnect into a transient fault.
+        self.pending.entry(path.to_ascii_uppercase()).or_insert(now);
     }
 
-    fn record_arrival(&mut self, path: &str) -> Option<std::time::Duration> {
-        self.pending.remove(path).map(|t| t.elapsed())
+    const RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+
+    fn record_arrival(&mut self, path: &str, now: Instant) -> Option<Duration> {
+        self.pending
+            .remove(&path.to_ascii_uppercase())
+            .and_then(|then| now.checked_duration_since(then))
+            .filter(|elapsed| *elapsed < Self::RETENTION)
     }
 }
 
@@ -86,6 +97,10 @@ fn push_event(
 ) {
     if category == DeviceCategory::Usb {
         usb_storage::invalidate_diagnostic_cache();
+    }
+    // An external Bluetooth adapter can arrive on the USB interface first.
+    if matches!(category, DeviceCategory::Usb | DeviceCategory::Bluetooth) {
+        crate::bluetooth::invalidate_diagnostic_cache();
     }
     let category_code = category.as_str().to_string();
     let friendly_name = device_name::resolve(&device_path, vid_pid.as_deref());
@@ -196,37 +211,61 @@ fn run_message_loop_inner() -> windows::core::Result<()> {
             None,
         )?;
 
-        register_device_notification(hwnd, DEVINTERFACE_USB_DEVICE)?;
-        register_device_notification(hwnd, DEVINTERFACE_BLUETOOTH)?;
-        logging::info("硬件断连监控已启动（USB + 蓝牙 GUID 已注册）");
+        let subscriptions = subscribe_interfaces(|guid| register_device_notification(hwnd, guid))?;
+        logging::info(format!(
+            "硬件断连监控已启动，已注册 {} 类设备接口",
+            subscriptions.len()
+        ));
 
         let mut msg = std::mem::zeroed();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        let result = loop {
+            match GetMessageW(&mut msg, None, 0, 0).0 {
+                -1 => break Err(windows::core::Error::from_thread()),
+                0 => break Ok(()),
+                _ => {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        };
+        for subscription in subscriptions {
+            let _ = UnregisterDeviceNotification(subscription);
         }
-
+        result?;
         UnregisterClassW(CLASS_NAME, Some(hinstance.into()))?;
     }
     Ok(())
 }
 
+fn subscribe_interfaces<T>(
+    mut register: impl FnMut(windows::core::GUID) -> windows::core::Result<T>,
+) -> windows::core::Result<Vec<T>> {
+    let usb = register(DEVINTERFACE_USB_DEVICE)
+        .inspect_err(|e| logging::warn(format!("USB notification unavailable: {e}")));
+    let bt = register(DEVINTERFACE_BLUETOOTH)
+        .inspect_err(|e| logging::warn(format!("Bluetooth notification unavailable: {e}")));
+    match (usb, bt) {
+        (Ok(usb), Ok(bt)) => Ok(vec![usb, bt]),
+        (Ok(active), Err(_)) | (Err(_), Ok(active)) => Ok(vec![active]),
+        (Err(error), Err(_)) => Err(error),
+    }
+}
+
 unsafe fn register_device_notification(
     hwnd: HWND,
     class_guid: windows::core::GUID,
-) -> windows::core::Result<()> {
+) -> windows::core::Result<HDEVNOTIFY> {
     let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
         dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
         dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
         dbcc_classguid: class_guid,
         ..Default::default()
     };
-    let _ = RegisterDeviceNotificationW(
+    RegisterDeviceNotificationW(
         HANDLE(hwnd.0),
         std::ptr::from_ref(&filter).cast(),
         DEVICE_NOTIFY_WINDOW_HANDLE,
-    )?;
-    Ok(())
+    )
 }
 
 unsafe extern "system" fn device_wnd_proc(
@@ -262,8 +301,18 @@ unsafe fn handle_device_change(wparam: WPARAM, lparam: LPARAM) {
         return;
     }
 
-    let iface = &*(lparam.0 as *const DEV_BROADCAST_DEVICEINTERFACE_W);
-    let path = read_device_interface_path(iface);
+    let offset = std::mem::offset_of!(DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_name);
+    let Some(bytes) = (hdr.dbch_size as usize).checked_sub(offset) else {
+        return;
+    };
+    let units = bytes / size_of::<u16>();
+    if !(2..=32768).contains(&units) {
+        return;
+    }
+    // The trailing UTF-16 array belongs to the notification buffer. Never
+    // search for its terminator beyond the size declared by Windows.
+    let start = (lparam.0 as *const u8).add(offset).cast::<u16>();
+    let path = read_device_interface_path(std::slice::from_raw_parts(start, units));
     if path.is_empty() {
         return;
     }
@@ -280,7 +329,9 @@ unsafe fn handle_device_change(wparam: WPARAM, lparam: LPARAM) {
                 Ok(g) => g,
                 Err(_) => return,
             };
-            if let Some(elapsed) = guard.record_arrival(&path) {
+            let elapsed = guard.record_arrival(&path, Instant::now());
+            drop(guard);
+            if let Some(elapsed) = elapsed {
                 let ms = elapsed.as_millis() as u64;
                 let threshold = Duration::from_millis(settings::get().transient_threshold_ms);
                 if is_transient_disconnect(elapsed, threshold) {
@@ -324,7 +375,8 @@ unsafe fn handle_device_change(wparam: WPARAM, lparam: LPARAM) {
                 Ok(g) => g,
                 Err(_) => return,
             };
-            guard.record_disconnect(&path);
+            guard.record_disconnect(&path, Instant::now());
+            drop(guard);
             logging::warn(format!("Remove {path}"));
             push_event(
                 "remove",
@@ -340,9 +392,57 @@ unsafe fn handle_device_change(wparam: WPARAM, lparam: LPARAM) {
     }
 }
 
-unsafe fn read_device_interface_path(iface: &DEV_BROADCAST_DEVICEINTERFACE_W) -> String {
-    use windows::core::PCWSTR;
-    PCWSTR(iface.dbcc_name.as_ptr())
-        .to_string()
-        .unwrap_or_default()
+fn read_device_interface_path(units: &[u16]) -> String {
+    let Some(end) = units.iter().position(|unit| *unit == 0) else {
+        return String::new();
+    };
+    String::from_utf16(&units[..end]).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_interface_does_not_stop_the_other_monitor() {
+        for supported in [DEVINTERFACE_USB_DEVICE, DEVINTERFACE_BLUETOOTH] {
+            let active = subscribe_interfaces(|guid| {
+                if guid == supported {
+                    Ok(guid)
+                } else {
+                    Err(windows::core::Error::empty())
+                }
+            })
+            .unwrap();
+            assert_eq!(active, [supported]);
+        }
+        assert!(subscribe_interfaces::<()>(|_| Err(windows::core::Error::empty())).is_err());
+    }
+
+    #[test]
+    fn reconnects_are_case_insensitive_but_specific_and_never_stale() {
+        let mut tracker = DisconnectTracker::new();
+        let start = Instant::now();
+        let later = start + Duration::from_secs(5);
+        tracker.record_disconnect("USB#1", start);
+        tracker.record_disconnect("usb#1", later);
+        assert_eq!(tracker.record_arrival("USB#2", later), None);
+        assert_eq!(
+            tracker.record_arrival("Usb#1", later),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(tracker.record_arrival("USB#1", later), None);
+        tracker.record_disconnect("USB#1", start);
+        assert_eq!(
+            tracker.record_arrival("usb#1", start + DisconnectTracker::RETENTION),
+            None
+        );
+    }
+
+    #[test]
+    fn reads_only_a_terminated_device_name_within_the_notification() {
+        assert_eq!(read_device_interface_path(&[65, 0, 66]), "A");
+        assert!(read_device_interface_path(&[65, 66]).is_empty());
+        assert!(read_device_interface_path(&[0xd800, 0]).is_empty());
+    }
 }

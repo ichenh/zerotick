@@ -140,13 +140,15 @@ npm run tauri dev
 npm run tauri:dev:admin
 ```
 
+可从音频页直接打开 Windows 声音设置，返回时会复查常规和多媒体默认设备。一键切换使用独立进程调用 Windows 非公开接口，不请求更改通信角色。若需完全排除此接口，可在构建时使用 Cargo 参数 `--no-default-features` 关闭默认功能 `audio-switch-compat`。
+
 ### 架构概览
 
 | 层 | 实现 |
 |----|------|
 | 界面 | Vite、Vanilla JavaScript、CSS、37 种内置且独立校验的界面语言 |
 | 桌面集成 | Tauri 2、托盘、通知、开机启动和原生对话框 |
-| 诊断 | Rust 调度 Win32 API、WMI、PowerShell 后备查询、事件日志和 Minidump/WinDbg 分析 |
+| 诊断 | Rust 调度 Win32 API、COM、WMI、事件日志和 Minidump/WinDbg 分析 |
 | 监控 | 事件驱动的 `WM_DEVICECHANGE` 消息泵与有明确超时的后台检测 |
 | 安全 | 后端参数校验、受保护进程规则、权限检查、超时和破坏性操作确认 |
 

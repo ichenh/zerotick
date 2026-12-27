@@ -1,23 +1,53 @@
 //! Windows 本地端口占用扫描与释放
-use crate::utils::process::CommandExt;
+use crate::utils::{command::run_command_with_timeout, logging};
 
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, WAIT_OBJECT_0,
+};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
+    MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
+};
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Threading::{
-    OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_ACCESS_RIGHTS, PROCESS_TERMINATE,
+    GetProcessTimes, IsProcessCritical, OpenProcess, TerminateProcess, WaitForSingleObject,
+    PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 
 const EXCLUDED_RANGES_TTL: Duration = Duration::from_secs(30);
 const PROCESS_SYNCHRONIZE: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(0x0010_0000);
 type ExcludedRangesCache = Option<(Instant, Vec<(u16, u16)>)>;
 static EXCLUDED_RANGES_CACHE: OnceLock<Mutex<ExcludedRangesCache>> = OnceLock::new();
+static PORT_SCANS: Mutex<VecDeque<PortScan>> = Mutex::new(VecDeque::new());
+static NEXT_SCAN: AtomicU64 = AtomicU64::new(1);
+const SCAN_TTL: Duration = Duration::from_secs(300);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
+
+struct PortScan {
+    id: String,
+    finished: Instant,
+    targets: Vec<ReleaseTarget>,
+}
+
+#[derive(Clone)]
+struct ReleaseTarget {
+    row: NetRow,
+    name: String,
+    created: u64,
+    batch: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExcludedRange {
@@ -54,7 +84,9 @@ pub struct PortEntry {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PortScanReport {
+    pub scan_id: String,
     pub excluded_ranges: Vec<ExcludedRange>,
+    pub excluded_error: Option<String>,
     pub entries: Vec<PortEntry>,
     pub releasable_count: usize,
     pub residual_releasable_count: usize,
@@ -67,27 +99,74 @@ pub struct ReleaseReport {
 }
 
 pub fn scan() -> Result<PortScanReport, String> {
+    // A process born after collection started cannot safely be associated
+    // with a row from that scan, even if Windows has already recycled its PID.
+    let started = ticks(unsafe { GetSystemTimeAsFileTime() });
     let (process_cache, excluded, rows) = std::thread::scope(|scope| {
         let process_task = scope.spawn(build_process_cache);
         let excluded_task = scope.spawn(load_excluded_ranges);
-        let rows_task = scope.spawn(parse_netstat);
+        let rows_task = scope.spawn(socket_rows);
         let process_cache = process_task
             .join()
             .map_err(|_| "进程扫描异常终止".to_string())?;
         let excluded = excluded_task
             .join()
-            .map_err(|_| "Windows 保留端口扫描异常终止".to_string())??;
+            .unwrap_or_else(|_| Err("Windows 保留端口扫描异常终止".to_string()));
         let rows = rows_task
             .join()
             .map_err(|_| "端口扫描异常终止".to_string())??;
         Ok::<_, String>((process_cache, excluded, rows))
     })?;
+    let (excluded, excluded_error) = match excluded {
+        Ok(ranges) => (ranges, None),
+        Err(error) => {
+            logging::warn(&error);
+            (Vec::new(), Some(error))
+        }
+    };
     let self_pid = std::process::id();
-
-    let mut entries: Vec<PortEntry> = rows
-        .into_iter()
-        .map(|row| build_entry(&row, &excluded, self_pid, &process_cache))
+    let mut targets = Vec::new();
+    let mut identities = HashMap::new();
+    let mut entries = Vec::with_capacity(rows.len());
+    // Termination affects a process, not just the selected socket. A
+    // second IPv6/UDP row cannot bypass a protected IPv4 TCP listener.
+    let reserved_owners: HashSet<_> = rows
+        .iter()
+        .filter(|r| is_reserved(r, &excluded))
+        .map(|r| r.pid)
         .collect();
+    for row in rows {
+        let mut entry = build_entry(&row, &excluded, self_pid, &process_cache);
+        if entry.can_terminate {
+            let created = identities.entry(row.pid).or_insert_with(|| {
+                ProcessHandle::open(row.pid, PROCESS_QUERY_LIMITED_INFORMATION)
+                    .and_then(|handle| handle.creation_time())
+                    .ok()
+                    .filter(|time| {
+                        *time != 0 && *time < started && !reserved_owners.contains(&row.pid)
+                    })
+            });
+            if let (Some(created), None, Some(name)) =
+                (*created, &excluded_error, &entry.process_name)
+            {
+                targets.push(ReleaseTarget {
+                    row,
+                    name: name.clone(),
+                    created,
+                    batch: entry.can_release,
+                });
+            } else {
+                entry.can_terminate = false;
+                entry.can_release = false;
+                entry.category = "in_use".into();
+                entry.category_label = "in_use".into();
+                entry.message_id = "unknown".into();
+                entry.message = "unknown".into();
+                entry.sort_priority = 2;
+            }
+        }
+        entries.push(entry);
+    }
 
     entries.sort_by(|a, b| {
         a.port
@@ -96,13 +175,29 @@ pub fn scan() -> Result<PortScanReport, String> {
             .then(a.pid.unwrap_or(0).cmp(&b.pid.unwrap_or(0)))
     });
 
-    let releasable_count = entries.iter().filter(|e| e.can_release).count();
+    let releasable_count = targets
+        .iter()
+        .filter(|target| target.batch)
+        .map(|target| target.row.pid)
+        .collect::<HashSet<_>>()
+        .len();
     let residual_releasable_count = entries
         .iter()
         .filter(|e| e.can_release && e.connection_key.is_some())
         .count();
 
+    let scan_id = NEXT_SCAN.fetch_add(1, Ordering::Relaxed).to_string();
+    let mut scans = PORT_SCANS.lock().map_err(|_| "端口快照不可用")?;
+    scans.retain(|scan| scan.finished.elapsed() <= SCAN_TTL);
+    scans.truncate(3);
+    scans.push_front(PortScan {
+        id: scan_id.clone(),
+        finished: Instant::now(),
+        targets,
+    });
     Ok(PortScanReport {
+        scan_id,
+        excluded_error,
         excluded_ranges: excluded
             .iter()
             .map(|(s, e)| ExcludedRange { start: *s, end: *e })
@@ -113,49 +208,63 @@ pub fn scan() -> Result<PortScanReport, String> {
     })
 }
 
-pub fn release_pid(pid: u32, expected_process_name: &str, port: u16) -> Result<(), String> {
-    let name = validate_terminable_process(pid)?;
-    validate_port_owner(pid, &name, expected_process_name, port)?;
-    terminate_pid(pid)?;
-    Ok(())
+fn confirmed_targets(
+    scan_id: &str,
+    include: impl Fn(&ReleaseTarget) -> bool,
+) -> Result<Vec<ReleaseTarget>, String> {
+    let scans = PORT_SCANS.lock().map_err(|_| "端口快照不可用")?;
+    let scan = scans
+        .iter()
+        .find(|scan| scan.id == scan_id && scan.finished.elapsed() <= SCAN_TTL)
+        .ok_or("端口扫描已过期，请重新扫描")?;
+    Ok(scan
+        .targets
+        .iter()
+        .filter(|t| include(t))
+        .cloned()
+        .collect())
 }
 
-fn release_releasable_pid(pid: u32, expected_process_name: &str, port: u16) -> Result<(), String> {
-    let name = validate_terminable_process(pid)?;
-    validate_port_owner(pid, &name, expected_process_name, port)?;
-    if !is_releasable_process(&name, pid, std::process::id()) {
-        return Err(format!("{name} (PID {pid}) 不属于可安全清理的进程"));
+pub fn release_pid(
+    pid: u32,
+    expected_process_name: &str,
+    port: u16,
+    scan_id: &str,
+) -> Result<(), String> {
+    let targets = confirmed_targets(scan_id, |target| {
+        target.row.pid == pid
+            && target.name.eq_ignore_ascii_case(expected_process_name)
+            && parse_port(&target.row.local) == Some(port)
+    })?;
+    if targets.is_empty() {
+        return Err("目标与端口扫描结果不符，请重新扫描".into());
     }
-    terminate_pid(pid)
+    terminate_verified(&targets, &query_excluded_ranges()?)
 }
 
-pub fn release_all_releasable() -> Result<ReleaseReport, String> {
-    let report = scan()?;
+pub fn release_all_releasable(scan_id: &str) -> Result<ReleaseReport, String> {
+    let targets = confirmed_targets(scan_id, |target| target.batch)?;
+    let excluded = query_excluded_ranges()?;
     let mut released = Vec::new();
     let mut errors = Vec::new();
-    let mut seen = HashSet::new();
-
-    for entry in report.entries.iter().filter(|e| e.can_release) {
-        let Some(pid) = entry.pid else { continue };
-        let Some(process_name) = entry.process_name.as_deref() else {
-            continue;
-        };
-        if !seen.insert(format!("pid:{pid}")) {
-            continue;
-        }
-        match release_releasable_pid(pid, process_name, entry.port) {
+    let mut by_pid = HashMap::<u32, Vec<ReleaseTarget>>::new();
+    for target in targets {
+        by_pid.entry(target.row.pid).or_default().push(target);
+    }
+    for (pid, targets) in by_pid {
+        match terminate_verified(&targets, &excluded) {
             Ok(()) => released.push(pid),
             Err(e) => errors.push(e),
         }
     }
 
     Ok(ReleaseReport {
-        released_pids: released.into_iter().filter(|p| *p > 0).collect(),
+        released_pids: released,
         errors,
     })
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct NetRow {
     protocol: String,
     local: String,
@@ -185,7 +294,7 @@ fn build_entry(
                 1,
                 None,
             )
-        } else if port_in_excluded(port, excluded) && row.state.eq_ignore_ascii_case("LISTENING") {
+        } else if is_reserved(row, excluded) {
             (
                 "system_reserved",
                 "system_reserved",
@@ -200,7 +309,11 @@ fn build_entry(
         } else if let Some(ref name) = process_name {
             if is_protected_process(name) {
                 ("in_use", "in_use", "protected", false, "protected", 3, None)
-            } else if is_releasable_process(name, row.pid, self_pid) {
+            } else if row.protocol == "TCP"
+                && row.state == "LISTENING"
+                && port != 0
+                && is_releasable_process(name, row.pid, self_pid)
+            {
                 (
                     "releasable",
                     "releasable",
@@ -228,7 +341,9 @@ fn build_entry(
         };
 
     let can_terminate = pid_opt.is_some_and(|pid| {
-        pid != self_pid
+        pid > 4
+            && port != 0
+            && pid != self_pid
             && matches!(category, "releasable" | "in_use")
             && process_name
                 .as_deref()
@@ -255,17 +370,12 @@ fn build_entry(
 }
 
 fn is_releasable_process(name: &str, pid: u32, self_pid: u32) -> bool {
-    if pid == self_pid {
-        return false;
-    }
-    let lower = name.to_lowercase();
-    if matches!(
-        lower.as_str(),
-        "node.exe" | "esbuild.exe" | "vite.exe" | "zerotick.exe"
-    ) {
-        return true;
-    }
-    false
+    pid > 4
+        && pid != self_pid
+        && matches!(
+            name.to_ascii_lowercase().as_str(),
+            "node.exe" | "esbuild.exe" | "vite.exe"
+        )
 }
 
 fn is_protected_process(name: &str) -> bool {
@@ -288,26 +398,217 @@ fn is_protected_process(name: &str) -> bool {
     )
 }
 
-fn port_in_excluded(port: u16, ranges: &[(u16, u16)]) -> bool {
-    ranges.iter().any(|(s, e)| port >= *s && port <= *e)
+fn is_reserved(row: &NetRow, ranges: &[(u16, u16)]) -> bool {
+    // The netsh query below covers IPv4 TCP only.
+    row.protocol == "TCP"
+        && !row.local.starts_with('[')
+        && row.state == "LISTENING"
+        && parse_port(&row.local)
+            .is_some_and(|port| ranges.iter().any(|(s, e)| port >= *s && port <= *e))
 }
 
 fn parse_port(addr: &str) -> Option<u16> {
-    let addr = addr.trim();
-    let (_, port_str) = if let Some(rest) = addr.strip_prefix('[') {
-        rest.split_once(']')?
-    } else {
-        addr.rsplit_once(':')?
-    };
-    port_str.parse().ok()
+    addr.trim()
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|a| a.port())
+}
+
+fn socket_rows() -> Result<Vec<NetRow>, String> {
+    native_rows(false).or_else(|error| {
+        logging::warn(format!("Windows IP Helper 端口扫描失败: {error}"));
+        parse_netstat().map_err(|fallback| format!("{error}; {fallback}"))
+    })
+}
+
+/// Passive listener evidence only. Do not request UDP, query excluded ranges,
+/// start netstat, apply the port panel's loopback filter, or mint a release ID.
+pub(crate) fn tcp_listeners() -> Result<Vec<(std::net::SocketAddr, u32)>, String> {
+    native_rows(true)?
+        .into_iter()
+        .map(|row| {
+            row.local
+                .parse()
+                .map(|addr| (addr, row.pid))
+                .map_err(|_| "Invalid local TCP listener address".to_string())
+        })
+        .collect()
+}
+
+fn native_rows(listeners_only: bool) -> Result<Vec<NetRow>, String> {
+    let mut rows = Vec::new();
+    for (tcp, family) in [
+        (true, AF_INET),
+        (true, AF_INET6),
+        (false, AF_INET),
+        (false, AF_INET6),
+    ] {
+        if listeners_only && !tcp {
+            continue;
+        }
+        let mut words = vec![0u32; 4096];
+        let mut filled = false;
+        for _ in 0..4 {
+            let mut bytes = (words.len() * 4) as u32;
+            let buf = Some(words.as_mut_ptr().cast());
+            // Both OWNER_PID table layouts contain only DWORDs and byte arrays.
+            // Windows fills an aligned buffer, starting with a DWORD row count.
+            let code = unsafe {
+                if tcp {
+                    GetExtendedTcpTable(
+                        buf,
+                        &mut bytes,
+                        false,
+                        family.0.into(),
+                        if listeners_only {
+                            TCP_TABLE_OWNER_PID_LISTENER
+                        } else {
+                            TCP_TABLE_OWNER_PID_ALL
+                        },
+                        0,
+                    )
+                } else {
+                    GetExtendedUdpTable(
+                        buf,
+                        &mut bytes,
+                        false,
+                        family.0.into(),
+                        UDP_TABLE_OWNER_PID,
+                        0,
+                    )
+                }
+            };
+            if code == ERROR_INSUFFICIENT_BUFFER.0 && bytes <= 32 * 1024 * 1024 {
+                words.resize(bytes.div_ceil(4) as usize, 0);
+            } else if code == 0 {
+                filled = true;
+                break;
+            } else {
+                return Err(format!("Windows 端口表读取失败: {code}"));
+            }
+        }
+        if !filled {
+            return Err("Windows 端口表持续变化，请重新扫描".into());
+        }
+        // Check each table's size before interpreting the rows. The types here
+        // are the exact OWNER_PID layouts paired with the API calls above.
+        macro_rules! table {
+            ($ty:ty) => {{
+                const _: () = assert!(std::mem::align_of::<$ty>() == 4);
+                let count = words[0] as usize;
+                if count > (words.len() - 1) / (size_of::<$ty>() / 4) {
+                    return Err("Windows 端口表长度无效".into());
+                }
+                unsafe { std::slice::from_raw_parts(words[1..].as_ptr().cast::<$ty>(), count) }
+            }};
+        }
+        let v4 = |ip: u32, port: u32| {
+            format!(
+                "{}:{}",
+                Ipv4Addr::from(ip.to_ne_bytes()),
+                u16::from_be(port as u16)
+            )
+        };
+        let v6 = |ip: [u8; 16], scope: u32, port: u32| {
+            std::net::SocketAddrV6::new(
+                Ipv6Addr::from(ip),
+                u16::from_be(port as u16),
+                0,
+                u32::from_be(scope),
+            )
+            .to_string()
+        };
+        let mut append = |pid, local: String, remote: String, state: &str| {
+            if (listeners_only && state == "LISTENING")
+                || (!listeners_only && is_local_binding(&local))
+            {
+                rows.push(NetRow {
+                    protocol: if tcp { "TCP".into() } else { "UDP".into() },
+                    local,
+                    remote,
+                    state: state.into(),
+                    pid,
+                });
+            }
+        };
+        match (tcp, family) {
+            (true, AF_INET) => {
+                for r in table!(MIB_TCPROW_OWNER_PID) {
+                    append(
+                        r.dwOwningPid,
+                        v4(r.dwLocalAddr, r.dwLocalPort),
+                        if r.dwState == 2 {
+                            "0.0.0.0:0".into()
+                        } else {
+                            v4(r.dwRemoteAddr, r.dwRemotePort)
+                        },
+                        tcp_state(r.dwState),
+                    );
+                }
+            }
+            (true, _) => {
+                for r in table!(MIB_TCP6ROW_OWNER_PID) {
+                    append(
+                        r.dwOwningPid,
+                        v6(r.ucLocalAddr, r.dwLocalScopeId, r.dwLocalPort),
+                        if r.dwState == 2 {
+                            "[::]:0".into()
+                        } else {
+                            v6(r.ucRemoteAddr, r.dwRemoteScopeId, r.dwRemotePort)
+                        },
+                        tcp_state(r.dwState),
+                    );
+                }
+            }
+            (false, AF_INET) => {
+                for r in table!(MIB_UDPROW_OWNER_PID) {
+                    append(
+                        r.dwOwningPid,
+                        v4(r.dwLocalAddr, r.dwLocalPort),
+                        "*:*".into(),
+                        "LISTENING",
+                    );
+                }
+            }
+            (false, _) => {
+                for r in table!(MIB_UDP6ROW_OWNER_PID) {
+                    append(
+                        r.dwOwningPid,
+                        v6(r.ucLocalAddr, r.dwLocalScopeId, r.dwLocalPort),
+                        "*:*".into(),
+                        "LISTENING",
+                    );
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn tcp_state(state: u32) -> &'static str {
+    match state {
+        1 => "CLOSED",
+        2 => "LISTENING",
+        3 => "SYN_SENT",
+        4 => "SYN_RECEIVED",
+        5 => "ESTABLISHED",
+        6 => "FIN_WAIT_1",
+        7 => "FIN_WAIT_2",
+        8 => "CLOSE_WAIT",
+        9 => "CLOSING",
+        10 => "LAST_ACK",
+        11 => "TIME_WAIT",
+        12 => "DELETE_TCB",
+        _ => "UNKNOWN",
+    }
 }
 
 fn parse_netstat() -> Result<Vec<NetRow>, String> {
-    let output = Command::new("netstat")
-        .hide_window()
-        .args(["-ano"])
-        .output()
-        .map_err(|e| format!("执行 netstat 失败: {e}"))?;
+    let output = run_command_with_timeout(
+        Command::new(crate::network::system_executable("netstat.exe")?).arg("-ano"),
+        COMMAND_TIMEOUT,
+    )
+    .map_err(|e| format!("执行 netstat 失败: {e}"))?;
     if !output.status.success() {
         return Err("netstat 返回非零状态".into());
     }
@@ -350,11 +651,10 @@ fn parse_netstat() -> Result<Vec<NetRow>, String> {
 }
 
 fn is_local_binding(addr: &str) -> bool {
-    let lower = addr.to_lowercase();
-    lower.starts_with("127.0.0.1:")
-        || lower.starts_with("[::1]:")
-        || lower.starts_with("0.0.0.0:")
-        || lower.starts_with("[::]:")
+    addr.parse::<std::net::SocketAddr>().is_ok_and(|a| {
+        let ip = a.ip().to_canonical();
+        ip.is_loopback() || ip.is_unspecified()
+    })
 }
 
 fn load_excluded_ranges() -> Result<Vec<(u16, u16)>, String> {
@@ -374,46 +674,77 @@ fn load_excluded_ranges() -> Result<Vec<(u16, u16)>, String> {
 }
 
 fn query_excluded_ranges() -> Result<Vec<(u16, u16)>, String> {
-    let output = Command::new("netsh")
-        .hide_window()
-        .args([
+    let output = run_command_with_timeout(
+        Command::new(crate::network::system_executable("netsh.exe")?).args([
             "interface",
             "ipv4",
             "show",
             "excludedportrange",
             "protocol=tcp",
-        ])
-        .output()
-        .map_err(|e| format!("执行 netsh 失败: {e}"))?;
-    let text = String::from_utf8_lossy(&output.stdout);
+        ]),
+        COMMAND_TIMEOUT,
+    )
+    .map_err(|e| format!("执行 netsh 失败: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("Windows 保留端口读取失败: {}", output.status));
+    }
+    parse_excluded_ranges(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_excluded_ranges(text: &str) -> Result<Vec<(u16, u16)>, String> {
+    // netsh may print localized help or an error even on successful exit.
+    // Only a recognizable table may report an empty set of exclusions.
+    const INVALID: &str = "Windows 保留端口表格式无法确认";
     let mut ranges = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.contains("开始端口") || line.contains("---") {
+    let mut header = false;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('*') {
             continue;
         }
-        let nums: Vec<u16> = line
-            .split_whitespace()
-            .filter_map(|p| p.parse().ok())
-            .collect();
-        if nums.len() >= 2 {
-            ranges.push((nums[0], nums[1]));
+        if !header {
+            let mut columns = line.split_whitespace();
+            let divider = |s: &str| s.len() >= 3 && s.bytes().all(|b| b == b'-');
+            header = columns.next().is_some_and(divider) && columns.next().is_some_and(divider);
+            continue;
         }
+        let mut fields = line.trim_end_matches('*').split_whitespace();
+        let start = fields
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or(INVALID)?;
+        let end = fields
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or(INVALID)?;
+        if start == 0 || start > end || fields.next().is_some() {
+            return Err(INVALID.into());
+        }
+        ranges.push((start, end));
+    }
+    if !header {
+        return Err(INVALID.into());
     }
     Ok(ranges)
 }
 
 fn build_process_cache() -> HashMap<u32, String> {
+    process_names().unwrap_or_else(|error| {
+        logging::warn(error);
+        HashMap::new()
+    })
+}
+
+pub(crate) fn process_names() -> Result<HashMap<u32, String>, String> {
     let mut map = HashMap::new();
     unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return map;
-        };
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            .map_err(|error| format!("Process snapshot: {error}"))?;
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        if Process32FirstW(snapshot, &mut entry).is_ok() {
+        let first = Process32FirstW(snapshot, &mut entry);
+        if first.is_ok() {
             loop {
                 let name = String::from_utf16_lossy(
                     &entry
@@ -430,66 +761,96 @@ fn build_process_cache() -> HashMap<u32, String> {
             }
         }
         let _ = CloseHandle(snapshot);
+        first.map_err(|error| format!("Read process snapshot: {error}"))?;
     }
-    map
+    Ok(map)
 }
 
 fn process_name(pid: u32, cache: &HashMap<u32, String>) -> Option<String> {
     cache.get(&pid).cloned()
 }
 
-fn validate_terminable_process(pid: u32) -> Result<String, String> {
-    let self_pid = std::process::id();
-    if pid == 0 {
-        return Err("无效 PID 0".into());
-    }
-    if pid == self_pid {
-        return Err("不能结束当前 ZeroTick 进程".into());
-    }
+struct ProcessHandle(HANDLE);
 
-    let process_cache = build_process_cache();
-    let Some(name) = process_name(pid, &process_cache) else {
-        return Err(format!("PID {pid} 已退出或无法识别，请重新扫描端口"));
-    };
-    if is_protected_process(&name) {
-        return Err(format!("{name} (PID {pid}) 为系统/关键进程，不可结束"));
-    }
-    Ok(name)
-}
-
-fn validate_port_owner(
-    pid: u32,
-    current_process_name: &str,
-    expected_process_name: &str,
-    port: u16,
-) -> Result<(), String> {
-    if !current_process_name.eq_ignore_ascii_case(expected_process_name) {
-        return Err(format!(
-            "PID {pid} 当前属于 {current_process_name}，与扫描结果 {expected_process_name} 不一致；请重新扫描端口"
-        ));
-    }
-    let still_owns_port = parse_netstat()?
-        .iter()
-        .any(|row| row.pid == pid && parse_port(&row.local) == Some(port));
-    if !still_owns_port {
-        return Err(format!(
-            "{current_process_name} (PID {pid}) 已不再占用端口 {port}；未结束进程，请重新扫描"
-        ));
-    }
-    Ok(())
-}
-
-fn terminate_pid(pid: u32) -> Result<(), String> {
-    unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid)
-            .map_err(|e| format!("OpenProcess 失败 (PID {pid}): {e}"))?;
-        if let Err(error) = TerminateProcess(handle, 1) {
-            let _ = CloseHandle(handle);
-            return Err(format!("结束进程失败 (PID {pid}): {error}"));
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
         }
-        let wait_result = WaitForSingleObject(handle, 5_000);
-        let _ = CloseHandle(handle);
-        if wait_result != WAIT_OBJECT_0 {
+    }
+}
+
+fn ticks(time: FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
+impl ProcessHandle {
+    fn open(pid: u32, rights: PROCESS_ACCESS_RIGHTS) -> Result<Self, String> {
+        unsafe { OpenProcess(rights, false, pid) }
+            .map(Self)
+            .map_err(|error| format!("无法访问进程 (PID {pid}): {error}"))
+    }
+
+    fn creation_time(&self) -> Result<u64, String> {
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let mut critical = windows::core::BOOL::default();
+        unsafe {
+            IsProcessCritical(self.0, &mut critical)
+                .map_err(|error| format!("无法确认系统关键进程状态: {error}"))?;
+            if critical.as_bool() {
+                return Err("不可结束系统关键进程".into());
+            }
+            GetProcessTimes(self.0, &mut created, &mut exited, &mut kernel, &mut user)
+                .map_err(|error| format!("无法核实进程启动时间: {error}"))?;
+        }
+        Ok(ticks(created))
+    }
+}
+
+fn still_owns_target(
+    target: &ReleaseTarget,
+    created: u64,
+    current_rows: &[NetRow],
+    excluded: &[(u16, u16)],
+) -> bool {
+    created != 0
+        && created == target.created
+        && !current_rows
+            .iter()
+            .any(|r| r.pid == target.row.pid && is_reserved(r, excluded))
+        && current_rows.contains(&target.row)
+}
+
+fn terminate_verified(targets: &[ReleaseTarget], excluded: &[(u16, u16)]) -> Result<(), String> {
+    let target = targets.first().ok_or("请重新扫描端口")?;
+    let pid = target.row.pid;
+    if pid <= 4 || pid == std::process::id() || is_protected_process(&target.name) {
+        return Err(format!("不可结束受保护进程 (PID {pid})"));
+    }
+    // Keep the same handle from identity validation through termination.
+    // A PID recycled after validation must never redirect the operation.
+    let handle = ProcessHandle::open(
+        pid,
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+    )?;
+    let rows = socket_rows()?;
+    let created = handle.creation_time()?;
+    if !targets
+        .iter()
+        .any(|t| still_owns_target(t, created, &rows, excluded))
+    {
+        return Err(format!(
+            "{} (PID {pid}) 的进程或端口已变化，未结束进程，请重新扫描",
+            target.name
+        ));
+    }
+    unsafe {
+        TerminateProcess(handle.0, 1)
+            .map_err(|error| format!("结束进程失败 (PID {pid}): {error}"))?;
+        if WaitForSingleObject(handle.0, 5_000) != WAIT_OBJECT_0 {
             return Err(format!("进程未在预期时间内退出 (PID {pid})"));
         }
     }
@@ -501,14 +862,118 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_ipv4_port() {
+    fn parses_ipv4_and_ipv6_ports() {
         assert_eq!(parse_port("127.0.0.1:55555"), Some(55555));
+        assert_eq!(parse_port("[::1]:5173"), Some(5173));
+        assert_eq!(parse_port("[::]:65535"), Some(65535));
+        assert_eq!(parse_port("[::]:65536"), None);
     }
 
     #[test]
-    fn detects_dev_residual_node() {
+    fn loopback_aliases_and_native_mapped_addresses_are_local_only() {
+        for local in [
+            "127.0.0.2:3000",
+            "[::ffff:127.0.0.4]:8080",
+            "[::1]:80",
+            "0.0.0.0:80",
+        ] {
+            assert!(is_local_binding(local));
+        }
+        for foreign in [
+            "127.0.0.1:99999",
+            "192.168.1.1:3000",
+            "[::ffff:10.0.0.1]:8080",
+        ] {
+            assert!(!is_local_binding(foreign));
+        }
+    }
+
+    #[test]
+    fn localized_empty_tables_are_distinct_from_missing_or_corrupt_evidence() {
+        let header = "开始端口    结束端口\r\n----------    --------\r\n";
+        assert_eq!(parse_excluded_ranges(header).unwrap(), vec![]);
+        assert_eq!(
+            parse_excluded_ranges(&format!(
+                "{header}  80   80 *\r\n  443 444*\r\n* - 管理员排除"
+            ))
+            .unwrap(),
+            [(80, 80), (443, 444)]
+        );
+        for bad in ["", "Access denied", "Unrecognized option: 1 2", "1 2"] {
+            assert!(parse_excluded_ranges(bad).is_err());
+        }
+        for bad in ["1", "0 10", "20 19", "1 65536", "100 200 300", "error"] {
+            assert!(parse_excluded_ranges(&format!("{header}1 10\n{bad}")).is_err());
+        }
+    }
+
+    #[test]
+    fn only_known_development_tools_are_batch_candidates() {
         assert!(is_releasable_process("node.exe", 123, 1));
         assert!(!is_releasable_process("chrome.exe", 123, 1));
+        assert!(!is_releasable_process("zerotick.exe", 123, 1));
+        assert!(!is_releasable_process("vite.exe", 123, 123));
+    }
+
+    #[test]
+    fn release_rejects_recycled_pid_rebound_address_and_new_reservation() {
+        let mut row = NetRow {
+            protocol: "TCP".into(),
+            local: "127.0.0.1:5173".into(),
+            remote: "0.0.0.0:0".into(),
+            state: tcp_state(2).into(),
+            pid: 123,
+        };
+        let target = ReleaseTarget {
+            row: row.clone(),
+            name: "node.exe".into(),
+            created: 99,
+            batch: true,
+        };
+        let current = std::slice::from_ref(&row);
+        assert!(still_owns_target(&target, 99, current, &[]));
+        assert!(!still_owns_target(&target, 100, current, &[]));
+        assert!(!still_owns_target(&target, 99, current, &[(5100, 5200)]));
+        let mut additional = row.clone();
+        additional.local = "0.0.0.0:5500".into();
+        let mut simultaneous = [row.clone(), additional];
+        assert!(!still_owns_target(
+            &target,
+            99,
+            &simultaneous,
+            &[(5500, 5600)]
+        ));
+        simultaneous[1].pid += 1;
+        assert!(still_owns_target(
+            &target,
+            99,
+            &simultaneous,
+            &[(5500, 5600)]
+        ));
+        row.local = "[::1]:5173".into();
+        assert!(!still_owns_target(&target, 99, &[row], &[]));
+    }
+
+    #[test]
+    fn batch_only_covers_listening_tcp_not_udp_or_established_connections() {
+        let mut row = NetRow {
+            protocol: "TCP".into(),
+            local: "127.0.0.1:5173".into(),
+            remote: "0.0.0.0:0".into(),
+            state: tcp_state(2).into(),
+            pid: 123,
+        };
+        let cache = HashMap::from([(123, "node.exe".to_string())]);
+        let reserved = [(5100, 5200)];
+        assert!(build_entry(&row, &[], 999, &cache).can_release);
+        assert!(!build_entry(&row, &reserved, 999, &cache).can_terminate);
+        row.state = tcp_state(5).into();
+        assert!(!build_entry(&row, &[], 999, &cache).can_release);
+        row.protocol = "UDP".into();
+        row.state = "LISTENING".into();
+        let datagram = build_entry(&row, &reserved, 999, &cache);
+        assert!(!datagram.can_release);
+        assert!(datagram.can_terminate);
     }
 
     #[test]

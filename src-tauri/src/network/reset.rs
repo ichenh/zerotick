@@ -105,15 +105,7 @@ impl Drop for OutputFile {
 }
 
 fn execute(result: &mut ResetResult) -> Result<(), String> {
-    let mut directory = [0u16; 32768];
-    let length = unsafe {
-        windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut directory))
-    } as usize;
-    if length == 0 || length >= directory.len() {
-        return Err("system_directory_unavailable".into());
-    }
-    let system_directory = std::path::PathBuf::from(String::from_utf16_lossy(&directory[..length]));
-    let executable = system_directory.join(result.kind.command());
+    let executable = super::system_executable(result.kind.command())?;
     let args = result.kind.args();
     // A private create_new file avoids pipe backpressure and keeps stdout/stderr
     // together, including netsh's per-component failures on a zero exit code.

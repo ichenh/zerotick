@@ -8,7 +8,7 @@ import {
   releaseSupplementLocalePatches,
 } from "./release-patches.js";
 import { OPTIONAL_LANGUAGE_OPTIONS } from "./catalog.js";
-import { officialWebsiteLabels } from "./shared-labels.js";
+import { audioDefaultLabels, audioStepLabels, bitlockerUnknownLabels, officialWebsiteLabels, storageWarningLabels, usbOperationLabels } from "./shared-labels.js";
 
 function deepMerge(base, patch) {
   const out = { ...base };
@@ -79,6 +79,12 @@ export function assembleLocaleBundle(definition) {
   // supplies translations; do not present missing keys as successful recovery.
   base.toolkit.audio.repair = deepMerge(en.toolkit.audio.repair, base.toolkit.audio.repair);
   base.toolkit.audio.muteUnavailable ??= en.toolkit.audio.muteUnavailable;
+  for (const key of ["lowerStep", "raiseStep", "volumeObserved"]) {
+    base.toolkit.audio[key] ??= audioStepLabels[source]?.[key] ?? en.toolkit.audio[key];
+  }
+  for (const key of ["soundSettings", "settingsHint", "switchUnconfirmed", "consoleDefault", "mediaDefault", "roleMismatch"]) {
+    base.toolkit.audio[key] ??= audioDefaultLabels[source]?.[key] ?? en.toolkit.audio[key];
+  }
   for (const key of ["scopeNotice", "noChanges"]) {
     base.diag.repair[key] ??= en.diag.repair[key];
   }
@@ -143,6 +149,11 @@ export function assembleLocaleBundle(definition) {
       ))
     : base;
   localized.meta = { ...(localized.meta ?? {}), locale: definition.code };
+  localized.toolkit.usb.bitlockerUnknown ??= bitlockerUnknownLabels[source] ?? en.toolkit.usb.bitlockerUnknown;
+  localized.toolkit.usb.storageWarning ??= storageWarningLabels[source] ?? en.toolkit.usb.storageWarning;
+  for (const key of ["outcomeUnknown", "operationBusy", "scopeUnknown", "partitionBlocked"]) {
+    localized.toolkit.usb[key] ??= usbOperationLabels[source]?.[key] ?? en.toolkit.usb[key];
+  }
   localized.about.website = officialWebsiteLabels[definition.code]
     ?? officialWebsiteLabels[source]
     ?? en.about.website;

@@ -140,7 +140,10 @@ fn parse_snapshot(
                     push_unique(&mut adapter.ipv4_addresses, ip.to_string());
                 }
                 Some(SocketIp::V6(ip, scope)) if !ip.is_unspecified() => {
-                    push_unique(&mut adapter.ipv6_addresses, ipv6_text(ip, scope));
+                    push_unique(
+                        &mut adapter.ipv6_addresses,
+                        ipv6_text(ip, scope, adapter.ipv6_if_index),
+                    );
                 }
                 _ => {}
             }
@@ -148,14 +151,14 @@ fn parse_snapshot(
         for gateway in buffer.nodes(native.FirstGatewayAddress, |node| node.Next)? {
             if let Some(ip) = buffer.socket_ip(&gateway.Address)? {
                 if !ip.is_unspecified() {
-                    push_unique(&mut adapter.gateways, ip.text());
+                    push_unique(&mut adapter.gateways, ip.text(adapter.ipv6_if_index));
                 }
             }
         }
         for server in buffer.nodes(native.FirstDnsServerAddress, |node| node.Next)? {
             if let Some(ip) = buffer.socket_ip(&server.Address)? {
                 if !ip.is_unspecified() {
-                    push_unique(&mut adapter.dns_servers, ip.text());
+                    push_unique(&mut adapter.dns_servers, ip.text(adapter.ipv6_if_index));
                 }
             }
         }
@@ -292,10 +295,10 @@ impl SocketIp {
         }
     }
 
-    fn text(&self) -> String {
+    fn text(&self, interface: u32) -> String {
         match self {
             Self::V4(ip) => ip.to_string(),
-            Self::V6(ip, scope) => ipv6_text(*ip, *scope),
+            Self::V6(ip, scope) => ipv6_text(*ip, *scope, interface),
         }
     }
 }
@@ -310,7 +313,14 @@ fn ipv4_from_network_u32(address: u32) -> Ipv4Addr {
     Ipv4Addr::from(address.to_ne_bytes())
 }
 
-fn ipv6_text(address: Ipv6Addr, scope: u32) -> String {
+fn ipv6_text(address: Ipv6Addr, scope: u32, interface: u32) -> String {
+    // A link-local address is meaningful only within one interface. Some
+    // drivers omit the zone in their returned SOCKADDR_IN6 values.
+    let scope = if scope == 0 && address.is_unicast_link_local() {
+        interface
+    } else {
+        scope
+    };
     if scope == 0 {
         address.to_string()
     } else {
@@ -374,9 +384,12 @@ mod tests {
 
     #[test]
     fn ipv6_preserves_link_local_scope_without_adding_a_global_scope() {
-        assert_eq!(ipv6_text("fe80::1".parse().unwrap(), 12), "fe80::1%12");
+        let router = "fe80::1".parse().unwrap();
+        assert_eq!(ipv6_text(router, 12, 7), "fe80::1%12");
+        assert_eq!(ipv6_text(router, 0, 7), "fe80::1%7");
+        assert_eq!(ipv6_text(router, 0, 0), "fe80::1");
         assert_eq!(
-            ipv6_text("2001:db8::42".parse().unwrap(), 0),
+            ipv6_text("2001:db8::42".parse().unwrap(), 0, 7),
             "2001:db8::42"
         );
     }

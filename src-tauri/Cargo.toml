@@ -1,6 +1,6 @@
 [package]
 name = "zerotick"
-version = "0.2.12"
+version = "0.2.21"
 description = "ZeroTick — Windows 系统故障诊断与实时追踪桌面软件"
 authors = ["ZeroTick Contributors"]
 license = "MIT"
@@ -10,6 +10,12 @@ rust-version = "1.85"
 [lib]
 name = "zerotick_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# One-click compatibility is optional. Windows Sound settings and the public
+# Core Audio diagnostics remain usable in a --no-default-features build.
+default = ["audio-switch-compat"]
+audio-switch-compat = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -34,6 +40,7 @@ windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Collections",
     "Storage_Streams",
+    "Wdk_System_SystemServices", # RtlGetVersion for Windows feature and service policies
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Graphics_Gdi",
@@ -63,6 +70,7 @@ windows = { version = "0.62", features = [
     "Win32_Media_Audio_Endpoints",
     "Win32_Networking_NetworkListManager",
     "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Rras",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",

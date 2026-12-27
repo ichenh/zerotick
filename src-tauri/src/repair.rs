@@ -3,8 +3,8 @@
 use crate::utils::logging;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::Path;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
 };
@@ -56,8 +56,7 @@ pub fn run_auto_repair() -> windows::core::Result<RepairReport> {
                 })
             })
             .collect::<Vec<_>>();
-        let power_task =
-            scope.spawn(|| scan_usb_power_management().map_err(|error| format!("{error}")));
+        let power_task = scope.spawn(scan_usb_power_management);
 
         let mut combined = ServiceRepairResult::default();
         for (index, task) in service_tasks.into_iter().enumerate() {
@@ -68,22 +67,18 @@ pub fn run_auto_repair() -> windows::core::Result<RepairReport> {
                     .push(format!("repair group {index} terminated unexpectedly")),
             }
         }
-        let power_result = power_task
-            .join()
-            .unwrap_or_else(|_| Err("USB power scan terminated unexpectedly".into()));
+        let power_result = power_task.join().unwrap_or_else(|_| {
+            (
+                Vec::new(),
+                Some("USB power scan terminated unexpectedly".into()),
+            )
+        });
         (combined, power_result)
     });
     report.services_restarted = service_result.repaired;
     report.services_healthy = service_result.healthy;
     report.service_errors = service_result.errors;
-    match power_result {
-        Ok(configs) => {
-            report.usb_power_configs = configs;
-        }
-        Err(e) => {
-            report.power_scan_error = Some(e);
-        }
-    }
+    (report.usb_power_configs, report.power_scan_error) = power_result;
     logging::info(format!(
         "performance repair_total_ms={}",
         started.elapsed().as_millis()
@@ -300,8 +295,27 @@ pub fn restart_audio_service() -> Result<(), String> {
             }
         };
         let operation = (|| {
-            // A disabled service may still be running. Check before STOP so a
-            // restart cannot knowingly leave an otherwise running engine stopped.
+            let state = query_service_status(service)
+                .map_err(|error| audio_service_error("读取当前状态", error))?
+                .dwCurrentState;
+            match service_recovery_plan(state) {
+                ServiceRecoveryPlan::WaitRunning => {
+                    wait_for_service_state(service, SERVICE_RUNNING)
+                        .map_err(|error| audio_service_error("等待现有启动或恢复", error))?;
+                }
+                ServiceRecoveryPlan::WaitPaused => {
+                    wait_for_service_state(service, SERVICE_PAUSED)
+                        .map_err(|error| audio_service_error("等待现有暂停", error))?;
+                }
+                ServiceRecoveryPlan::WaitStopped => {
+                    wait_for_service_state(service, SERVICE_STOPPED)
+                        .map_err(|error| audio_service_error("等待现有停止", error))?;
+                }
+                ServiceRecoveryPlan::Unsupported => return Err(service_state_changed_error()),
+                _ => {}
+            }
+            // Configuration may change while an external transition runs.
+            // Read it only after waiting and before taking down a live engine.
             let mut bytes_needed = 0u32;
             if let Err(error) = QueryServiceConfigW(service, None, 0, &mut bytes_needed) {
                 if error.code()
@@ -328,24 +342,12 @@ pub fn restart_audio_service() -> Result<(), String> {
                     "Windows Audio 已被禁用，未停止服务或更改其启动设置",
                 ));
             }
-            let state = query_service_status(service)
-                .map_err(|error| audio_service_error("读取当前状态", error))?
-                .dwCurrentState;
-            match service_recovery_plan(state) {
-                ServiceRecoveryPlan::WaitRunning => {
-                    wait_for_service_state(service, SERVICE_RUNNING)
-                        .map_err(|error| audio_service_error("等待现有启动或恢复", error))?;
-                }
-                ServiceRecoveryPlan::WaitPaused => {
-                    wait_for_service_state(service, SERVICE_PAUSED)
-                        .map_err(|error| audio_service_error("等待现有暂停", error))?;
-                }
-                ServiceRecoveryPlan::WaitStopped => {
-                    wait_for_service_state(service, SERVICE_STOPPED)
-                        .map_err(|error| audio_service_error("等待现有停止", error))?;
-                }
-                ServiceRecoveryPlan::Unsupported => return Err(service_state_changed_error()),
-                _ => {}
+            if !matches!(
+                (*config).dwStartType,
+                windows::Win32::System::Services::SERVICE_AUTO_START
+                    | windows::Win32::System::Services::SERVICE_DEMAND_START
+            ) {
+                return Err(service_state_changed_error());
             }
             let state = query_service_status(service)
                 .map_err(|error| audio_service_error("复查停止前状态", error))?
@@ -398,99 +400,135 @@ unsafe fn wait_for_service_state(
     service: windows::Win32::System::Services::SC_HANDLE,
     desired: SERVICE_STATUS_CURRENT_STATE,
 ) -> windows::core::Result<()> {
-    let absolute_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    wait_for_transition(
+        desired,
+        || unsafe { query_service_status(service) },
+        std::time::Instant::now,
+        std::thread::sleep,
+    )
+}
+
+fn wait_for_transition(
+    desired: SERVICE_STATUS_CURRENT_STATE,
+    mut query: impl FnMut() -> windows::core::Result<SERVICE_STATUS_PROCESS>,
+    now: impl Fn() -> std::time::Instant,
+    mut wait: impl FnMut(std::time::Duration),
+) -> windows::core::Result<()> {
+    use std::time::Duration;
+    let mut last_progress = now();
+    let absolute_deadline = last_progress + Duration::from_secs(60);
     let mut last_checkpoint = 0;
-    let mut last_progress = std::time::Instant::now();
-    loop {
-        let status = query_service_status(service)?;
+    let mut last_state = None;
+    while now() < absolute_deadline {
+        let status = query()?;
+        let observed = now();
+        if observed >= absolute_deadline {
+            break;
+        }
         if status.dwCurrentState == desired {
             return Ok(());
         }
-        if status.dwCheckPoint > last_checkpoint {
+        // A transition into another pending state may reset the checkpoint.
+        // Neither progress nor a large driver wait hint extends the hard cap.
+        if last_state != Some(status.dwCurrentState) || status.dwCheckPoint > last_checkpoint {
+            last_state = Some(status.dwCurrentState);
             last_checkpoint = status.dwCheckPoint;
-            last_progress = std::time::Instant::now();
+            last_progress = observed;
         }
         let wait_hint_ms = if status.dwWaitHint == 0 {
             10_000
         } else {
             status.dwWaitHint.clamp(1_000, 30_000)
         };
-        let wait_hint = std::time::Duration::from_millis(wait_hint_ms as u64);
-        if std::time::Instant::now() >= absolute_deadline || last_progress.elapsed() > wait_hint {
-            return Err(windows::core::Error::new(
-                windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_TIMEOUT.0),
-                format!("服务未在预期时间内进入状态 {}", desired.0),
-            ));
+        let deadline =
+            absolute_deadline.min(last_progress + Duration::from_millis(wait_hint_ms.into()));
+        if observed >= deadline {
+            break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(
-            (status.dwWaitHint / 10).clamp(100, 1_000) as u64,
-        ));
+        wait(
+            Duration::from_millis((status.dwWaitHint / 10).clamp(100, 1_000).into())
+                .min(deadline - observed),
+        );
     }
+    Err(windows::core::Error::new(
+        windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_TIMEOUT.0),
+        format!("服务未在预期时间内进入状态 {}", desired.0),
+    ))
 }
 
-fn scan_usb_power_management() -> windows::core::Result<Vec<UsbPowerConfig>> {
+fn scan_usb_power_management() -> (Vec<UsbPowerConfig>, Option<String>) {
     let mut results = Vec::new();
+    let mut first_error = None;
     unsafe {
         let mut usb_key = HKEY::default();
-        RegOpenKeyExW(
+        if let Err(error) = RegOpenKeyExW(
             HKEY_LOCAL_MACHINE,
             windows::core::w!(r"SYSTEM\CurrentControlSet\Enum\USB"),
             None,
             KEY_READ,
             &mut usb_key,
         )
-        .ok()?;
-        scan_registry_tree(usb_key, Path::new("HKLM\\Enum\\USB"), &mut results)?;
+        .ok()
+        {
+            return (Vec::new(), Some(error.to_string()));
+        }
+        scan_registry_tree(usb_key, None, &mut results, &mut first_error);
         let _ = RegCloseKey(usb_key);
     }
-    Ok(group_usb_power_nodes(results))
+    (group_usb_power_nodes(results), first_error)
 }
 
+// Enum\USB\<hardware ID>\<instance>\Device Parameters is the only target.
+// Deeper children are unrelated and include restricted property subtrees.
 unsafe fn scan_registry_tree(
     key: HKEY,
-    path_prefix: &Path,
+    hardware_id: Option<&str>,
     results: &mut Vec<(String, String)>,
-) -> windows::core::Result<()> {
+    first_error: &mut Option<String>,
+) {
     let mut index = 0u32;
     loop {
         let mut name_buf = [0u16; 256];
         let mut name_len = name_buf.len() as u32;
-        let mut class_buf = [0u16; 256];
-        let mut class_len = class_buf.len() as u32;
         let result = RegEnumKeyExW(
             key,
             index,
             Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
             &mut name_len,
             None,
-            Some(windows::core::PWSTR(class_buf.as_mut_ptr())),
-            Some(&mut class_len),
+            None,
+            None,
             None,
         );
-        if result.is_err() {
+        if result == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if let Err(error) = result.ok() {
+            first_error.get_or_insert_with(|| error.to_string());
             break;
         }
         index += 1;
         let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
         let mut sub_key = HKEY::default();
-        if RegOpenKeyExW(key, PCWSTR(name_buf.as_ptr()), None, KEY_READ, &mut sub_key).is_err() {
+        if let Err(error) =
+            RegOpenKeyExW(key, PCWSTR(name_buf.as_ptr()), None, KEY_READ, &mut sub_key).ok()
+        {
+            first_error.get_or_insert_with(|| error.to_string());
             continue;
         }
-        if let Some(val) = read_dword_value(sub_key, "Device Parameters") {
-            if val == 1 {
-                let hardware_id = path_prefix
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("USB")
-                    .to_string();
-                results.push((hardware_id, sub_name.clone()));
+        if let Some(id) = hardware_id {
+            match read_dword_value(sub_key, "Device Parameters") {
+                Ok(Some(1)) => results.push((id.to_string(), sub_name)),
+                Ok(_) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
+        } else {
+            scan_registry_tree(sub_key, Some(&sub_name), results, first_error);
         }
-        let sub_path = path_prefix.join(&sub_name);
-        let _ = scan_registry_tree(sub_key, &sub_path, results);
         let _ = RegCloseKey(sub_key);
     }
-    Ok(())
 }
 
 fn group_usb_power_nodes(nodes: Vec<(String, String)>) -> Vec<UsbPowerConfig> {
@@ -520,12 +558,14 @@ fn group_usb_power_nodes(nodes: Vec<(String, String)>) -> Vec<UsbPowerConfig> {
         .collect()
 }
 
-unsafe fn read_dword_value(key: HKEY, sub_path: &str) -> Option<u32> {
+unsafe fn read_dword_value(key: HKEY, sub_path: &str) -> Result<Option<u32>, String> {
     let wide_sub: Vec<u16> = sub_path.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sub_key = HKEY::default();
-    if RegOpenKeyExW(key, PCWSTR(wide_sub.as_ptr()), None, KEY_READ, &mut sub_key).is_err() {
-        return None;
+    let opened = RegOpenKeyExW(key, PCWSTR(wide_sub.as_ptr()), None, KEY_READ, &mut sub_key);
+    if opened == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
     }
+    opened.ok().map_err(|e| e.to_string())?;
     let value_name = windows::core::w!("EnhancedPowerManagementEnabled");
     let mut data: u32 = 0;
     let mut data_size = std::mem::size_of::<u32>() as u32;
@@ -539,15 +579,105 @@ unsafe fn read_dword_value(key: HKEY, sub_path: &str) -> Option<u32> {
         Some(&mut data_size),
     );
     let _ = RegCloseKey(sub_key);
-    if result.is_ok() {
-        Some(data)
-    } else {
-        None
+    if result == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
     }
+    result.ok().map_err(|e| e.to_string())?;
+    if value_type != windows::Win32::System::Registry::REG_DWORD
+        || data_size != std::mem::size_of::<u32>() as u32
+    {
+        return Err("Unexpected type for USB enhanced power management setting.".into());
+    }
+    Ok(Some(data))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Services::SERVICE_STATUS_PROCESS;
+
+    #[test]
+    fn stalled_and_perpetually_advancing_services_are_bounded_without_sleeping() {
+        for (hint, progress, seconds) in [
+            (0, false, 10),
+            (1, false, 1),
+            (u32::MAX, false, 30),
+            (u32::MAX, true, 60),
+        ] {
+            let start = Instant::now();
+            let clock = Cell::new(start);
+            let mut checkpoint = 0;
+            let result = super::wait_for_transition(
+                SERVICE_RUNNING,
+                || {
+                    if progress {
+                        checkpoint += 1;
+                    }
+                    Ok(SERVICE_STATUS_PROCESS {
+                        dwCurrentState: SERVICE_START_PENDING,
+                        dwWaitHint: hint,
+                        dwCheckPoint: checkpoint,
+                        ..Default::default()
+                    })
+                },
+                || clock.get(),
+                |delay| clock.set(clock.get() + delay),
+            );
+            assert_eq!(
+                result.unwrap_err().code(),
+                windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_TIMEOUT.0)
+            );
+            assert_eq!(clock.get() - start, Duration::from_secs(seconds));
+        }
+    }
+
+    #[test]
+    fn service_wait_accepts_fresh_progress_and_rejects_late_success_or_denied_status() {
+        let clock = Cell::new(Instant::now());
+        let mut replies = [
+            SERVICE_START_PENDING,
+            SERVICE_CONTINUE_PENDING,
+            SERVICE_RUNNING,
+        ]
+        .into_iter();
+        super::wait_for_transition(
+            SERVICE_RUNNING,
+            || {
+                Ok(SERVICE_STATUS_PROCESS {
+                    dwCurrentState: replies.next().unwrap(),
+                    dwWaitHint: 10_000,
+                    ..Default::default()
+                })
+            },
+            || clock.get(),
+            |delay| clock.set(clock.get() + delay),
+        )
+        .unwrap();
+        assert!(replies.next().is_none());
+        let late = super::wait_for_transition(
+            SERVICE_RUNNING,
+            || {
+                clock.set(clock.get() + Duration::from_secs(61));
+                Ok(SERVICE_STATUS_PROCESS {
+                    dwCurrentState: SERVICE_RUNNING,
+                    ..Default::default()
+                })
+            },
+            || clock.get(),
+            |_| panic!(),
+        );
+        assert!(late.is_err());
+        let denied = windows::Win32::Foundation::E_ACCESSDENIED;
+        let error = super::wait_for_transition(
+            SERVICE_RUNNING,
+            || Err(windows::core::Error::from_hresult(denied)),
+            || clock.get(),
+            |_| panic!(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), denied);
+    }
     use super::{group_usb_power_nodes, service_recovery_plan, ServiceRecoveryPlan};
     use windows::Win32::System::Services::{
         SERVICE_CONTINUE_PENDING, SERVICE_PAUSED, SERVICE_PAUSE_PENDING, SERVICE_RUNNING,

@@ -137,7 +137,7 @@ struct Win32OperatingSystem {
 #[derive(Debug, Clone)]
 struct ServiceSnapshot {
     services: Vec<Win32Service>,
-    windows_11_workstation: bool,
+    windows_11_workstation: Option<bool>,
 }
 
 #[derive(Default)]
@@ -153,21 +153,18 @@ pub struct ServicesReport {
 }
 
 pub fn diagnose_group(defs: &'static [ServiceDef]) -> Result<ServicesReport, String> {
-    let snapshot = service_snapshot()?;
-    Ok(build_report(defs, &snapshot))
+    let platform = native_workstation_policy(defs);
+    collect_services(
+        defs,
+        platform,
+        query_service_native,
+        service_snapshot,
+        query_service_parts,
+    )
 }
 
-/// Query required services directly through the Service Control Manager. This
-/// avoids waiting behind unrelated WMI jobs while preserving the same state and
-/// start-mode evidence. Groups with on-demand OS-specific policy keep using the
-/// WMI snapshot so their Windows-version interpretation remains unchanged.
+/// Strict live verification for repairs: no cached or alternate service rows.
 pub fn diagnose_group_native(defs: &'static [ServiceDef]) -> Result<ServicesReport, String> {
-    if defs
-        .iter()
-        .any(|definition| definition.run_policy != ServiceRunPolicy::Required)
-    {
-        return Err("native service query does not support OS-specific run policies".into());
-    }
     let services = defs
         .iter()
         .map(|definition| query_service_native(definition.name))
@@ -176,9 +173,107 @@ pub fn diagnose_group_native(defs: &'static [ServiceDef]) -> Result<ServicesRepo
         defs,
         &ServiceSnapshot {
             services,
-            windows_11_workstation: false,
+            windows_11_workstation: native_workstation_policy(defs),
         },
     ))
+}
+
+fn collect_services(
+    defs: &'static [ServiceDef],
+    mut platform: Option<bool>,
+    mut query: impl FnMut(&str) -> Result<Win32Service, String>,
+    fallback: impl FnOnce() -> Result<ServiceSnapshot, String>,
+    mut parts: impl FnMut(&str) -> Result<(Option<String>, Option<String>), String>,
+) -> Result<ServicesReport, String> {
+    let mut services = Vec::with_capacity(defs.len());
+    let mut failed = Vec::new();
+    for def in defs {
+        match query(def.name) {
+            Ok(service) => services.push(service),
+            Err(error) => {
+                crate::utils::logging::warn(format!("SCM {}: {error}", def.name));
+                failed.push(def.name);
+            }
+        }
+    }
+    // A restricted service must never force a downgrade of the entire
+    // group to a cached WMI snapshot. Resolve only the missing evidence.
+    if !failed.is_empty() || platform.is_none() && needs_platform(defs) {
+        let snapshot = fallback();
+        if let Err(error) = &snapshot {
+            crate::utils::logging::warn(format!("Service snapshot unavailable: {error}"));
+        }
+        let snapshot = snapshot.as_ref().ok();
+        platform = platform.or_else(|| snapshot.and_then(|s| s.windows_11_workstation));
+        let mut unavailable = Vec::new();
+        for name in failed {
+            let row = snapshot.and_then(|s| {
+                s.services.iter().find(|s| {
+                    s.name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                })
+            });
+            let mut service = row.cloned().unwrap_or_else(|| Win32Service {
+                name: Some(name.to_owned()),
+                state: None,
+                start_mode: None,
+            });
+            if service.state.is_none() || service.start_mode.is_none() {
+                match parts(name) {
+                    Ok((None, None)) => continue, // SCM confirmed absence
+                    Ok((state, mode)) => {
+                        service.state = state.or(service.state);
+                        service.start_mode = mode.or(service.start_mode);
+                    }
+                    Err(error) => {
+                        crate::utils::logging::warn(format!("SCM partial query {name}: {error}"));
+                        if row.is_none() {
+                            unavailable.push(error);
+                        }
+                    }
+                }
+            }
+            services.push(service);
+        }
+        if !defs.is_empty() && unavailable.len() == defs.len() {
+            return Err(unavailable.join("; "));
+        }
+    }
+    Ok(build_report(
+        defs,
+        &ServiceSnapshot {
+            services,
+            windows_11_workstation: platform,
+        },
+    ))
+}
+
+fn needs_platform(defs: &[ServiceDef]) -> bool {
+    defs.iter()
+        .any(|def| def.run_policy == ServiceRunPolicy::Windows11OnDemand)
+}
+
+fn workstation_policy(build: u32, product: u32) -> Option<bool> {
+    match (build, product) {
+        (0, _) => None,
+        (_, 1) => Some(build >= 22_000),
+        (_, 2 | 3) => Some(false), // domain controller or server
+        _ => None,
+    }
+}
+
+fn native_workstation_policy(defs: &[ServiceDef]) -> Option<bool> {
+    if !needs_platform(defs) {
+        return None;
+    }
+    if let Some(known) = WINDOWS_11_WORKSTATION.get() {
+        return Some(*known);
+    }
+    let version = crate::utils::windows_host::version()?;
+    let policy = workstation_policy(version.build, version.product)?;
+    let _ = WINDOWS_11_WORKSTATION.set(policy);
+    Some(policy)
 }
 
 pub fn invalidate_diagnostic_cache() {
@@ -258,6 +353,52 @@ fn query_service_native(name: &str) -> Result<Win32Service, String> {
     }
 }
 
+/// A caller may have access to only one of the two fields. This path runs
+/// after the combined SCM query and the WMI snapshot cannot supply both.
+/// Two missing fields mean confirmed absence, never an access failure.
+pub(crate) fn query_service_parts(name: &str) -> Result<(Option<String>, Option<String>), String> {
+    use windows::core::{Owned, HRESULT};
+    use windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+    use windows::Win32::System::Services::{QueryServiceStatus, SERVICE_STATUS};
+
+    let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+    let manager = unsafe {
+        Owned::new(
+            OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
+                .map_err(|err| format!("open service manager: {err}"))?,
+        )
+    };
+    let open = |access| unsafe {
+        OpenServiceW(*manager, PCWSTR(wide.as_ptr()), access).map(|handle| Owned::new(handle))
+    };
+    let status = open(SERVICE_QUERY_STATUS);
+    let config = open(SERVICE_QUERY_CONFIG);
+    let missing = HRESULT::from_win32(ERROR_SERVICE_DOES_NOT_EXIST.0);
+    if matches!((&status, &config), (Err(a), Err(b)) if a.code() == missing && b.code() == missing)
+    {
+        return Ok((None, None));
+    }
+    let state = status.and_then(|service| {
+        let mut info = SERVICE_STATUS::default();
+        unsafe { QueryServiceStatus(*service, &mut info) }?;
+        Ok(service_state_name(info.dwCurrentState).to_string())
+    });
+    let mode = config.map_err(|e| e.to_string()).and_then(|service| {
+        unsafe { query_service_start_type_native(*service) }
+            .map(|value| service_start_mode_name(value).to_string())
+    });
+    if let (Err(state), Err(mode)) = (&state, &mode) {
+        return Err(format!("query {name}: status={state}, config={mode}"));
+    }
+    if let Err(error) = &state {
+        crate::utils::logging::warn(format!("{name} status unavailable: {error}"));
+    }
+    if let Err(error) = &mode {
+        crate::utils::logging::warn(format!("{name} configuration unavailable: {error}"));
+    }
+    Ok((state.ok(), mode.ok()))
+}
+
 unsafe fn query_service_status_native(
     service: SC_HANDLE,
 ) -> Result<SERVICE_STATUS_PROCESS, String> {
@@ -330,10 +471,12 @@ fn build_report(defs: &'static [ServiceDef], snapshot: &ServiceSnapshot) -> Serv
 
     let mut report = ServicesReport::default();
     for def in defs {
-        let svc = snapshot
-            .services
-            .iter()
-            .find(|service| service.name.as_deref() == Some(def.name));
+        let svc = snapshot.services.iter().find(|service| {
+            service
+                .name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(def.name))
+        });
         let (state, start_mode) = match svc {
             Some(s) => (s.state.clone(), s.start_mode.clone()),
             None => (None, None),
@@ -343,7 +486,7 @@ fn build_report(defs: &'static [ServiceDef], snapshot: &ServiceSnapshot) -> Serv
             def.run_policy,
             state.as_deref(),
             start_mode.as_deref(),
-            snapshot.windows_11_workstation,
+            snapshot.windows_11_workstation == Some(true),
         );
 
         report.services.push(ServiceEntry {
@@ -374,16 +517,30 @@ fn build_report(defs: &'static [ServiceDef], snapshot: &ServiceSnapshot) -> Serv
             continue;
         }
 
+        let policy_unknown = snapshot.windows_11_workstation.is_none()
+            && is_expected_stopped(
+                def.run_policy,
+                state.as_deref(),
+                start_mode.as_deref(),
+                true,
+            );
         match state.as_deref() {
-            Some("Running") => {}
+            Some("Running")
+                if matches!(
+                    start_mode.as_deref(),
+                    Some("Auto" | "Manual" | "System" | "Boot")
+                ) => {}
             Some(_) if expected_stopped => {}
-            Some(s) => report.issues.push(ServiceIssue {
+            Some(
+                s @ ("Stopped" | "Paused" | "Start Pending" | "Stop Pending" | "Pause Pending"
+                | "Continue Pending"),
+            ) if !policy_unknown => report.issues.push(ServiceIssue {
                 id: "not_running".into(),
                 service_name: def.name.to_string(),
                 label_id: def.label_id.to_string(),
                 state: Some(s.to_string()),
             }),
-            None => report.issues.push(ServiceIssue {
+            _ => report.issues.push(ServiceIssue {
                 id: "status_unknown".into(),
                 service_name: def.name.to_string(),
                 label_id: def.label_id.to_string(),
@@ -395,25 +552,24 @@ fn build_report(defs: &'static [ServiceDef], snapshot: &ServiceSnapshot) -> Serv
     report
 }
 
-fn is_windows_11_workstation(wmi: &WMIConnection) -> bool {
+fn is_windows_11_workstation(wmi: &WMIConnection) -> Option<bool> {
     if let Some(cached) = WINDOWS_11_WORKSTATION.get() {
-        return *cached;
+        return Some(*cached);
     }
     let Ok(systems) = wmi.raw_query::<Win32OperatingSystem>(
         "SELECT BuildNumber, ProductType FROM Win32_OperatingSystem",
     ) else {
-        return false;
+        return None;
     };
-    let value = systems.first().is_some_and(|system| {
-        system.product_type == Some(1)
-            && system
-                .build_number
-                .as_deref()
-                .and_then(|build| build.parse::<u32>().ok())
-                .is_some_and(|build| build >= 22_000)
-    });
+    let [system] = systems.as_slice() else {
+        return None;
+    };
+    let value = workstation_policy(
+        system.build_number.as_deref()?.parse().ok()?,
+        system.product_type?,
+    )?;
     let _ = WINDOWS_11_WORKSTATION.set(value);
-    value
+    Some(value)
 }
 
 fn is_expected_stopped(
@@ -430,6 +586,154 @@ fn is_expected_stopped(
 
 #[cfg(test)]
 mod tests {
+    fn row(name: &str, state: &str, mode: &str) -> super::Win32Service {
+        super::Win32Service {
+            name: Some(name.into()),
+            state: Some(state.into()),
+            start_mode: Some(mode.into()),
+        }
+    }
+
+    #[test]
+    fn nla_policy_distinguishes_windows_10_11_server_and_unknown_skus() {
+        for (build, sku, expected) in [
+            (14393, 1, Some(false)),
+            (19045, 1, Some(false)),
+            (22000, 1, Some(true)),
+            (26100, 1, Some(true)),
+            (26100, 2, Some(false)),
+            (26100, 3, Some(false)),
+            (0, 1, None),
+            (26100, 0, None),
+        ] {
+            let platform = super::workstation_policy(build, sku);
+            assert_eq!(platform, expected);
+            let report = super::collect_services(
+                super::NETWORK,
+                platform,
+                |name| {
+                    Ok(if name == "NlaSvc" {
+                        row(name, "Stopped", "Manual")
+                    } else {
+                        row(name, "Running", "Auto")
+                    })
+                },
+                || {
+                    assert!(platform.is_none());
+                    Err("OS unavailable".into())
+                },
+                |_| panic!(),
+            )
+            .unwrap();
+            assert_eq!(report.services[2].expected_stopped, expected == Some(true));
+            assert_eq!(
+                report.issues.first().map(|s| s.id.as_str()),
+                match expected {
+                    Some(true) => None,
+                    Some(false) => Some("not_running"),
+                    None => Some("status_unknown"),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn restricted_service_does_not_replace_a_live_stop_with_stale_wmi_running() {
+        let report = super::collect_services(
+            super::AUDIO,
+            None,
+            |name| {
+                if name == "Audiosrv" {
+                    Err("denied".into())
+                } else {
+                    Ok(row(name, "Stopped", "Auto"))
+                }
+            },
+            || {
+                Ok(super::ServiceSnapshot {
+                    windows_11_workstation: None,
+                    services: vec![
+                        row("AudioEndpointBuilder", "Running", "Auto"),
+                        row("AUDIOSRV", "Running", "Manual"),
+                    ],
+                })
+            },
+            |_| panic!(),
+        )
+        .unwrap();
+        assert_eq!(report.services[0].state.as_deref(), Some("Stopped"));
+        assert_eq!(report.services[1].state.as_deref(), Some("Running"));
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(report.issues[0].id, "not_running");
+    }
+
+    #[test]
+    fn absence_and_unreadable_evidence_are_distinct_without_wmi() {
+        for (parts, issue) in [
+            (Ok((None, None)), "missing"),
+            (Ok((Some("Running".to_string()), None)), "status_unknown"),
+            (Err("denied".to_string()), "status_unknown"),
+        ] {
+            let report = super::collect_services(
+                super::AUDIO,
+                None,
+                |name| {
+                    if name == "Audiosrv" {
+                        Err("denied".into())
+                    } else {
+                        Ok(row(name, "Running", "Auto"))
+                    }
+                },
+                || Err("disconnected".into()),
+                |_| parts.clone(),
+            )
+            .unwrap();
+            assert_eq!(report.issues.len(), 1);
+            assert_eq!(report.issues[0].id, issue);
+        }
+        assert!(super::collect_services(
+            super::BLUETOOTH,
+            None,
+            |_| Err("denied".into()),
+            || Err("disconnected".into()),
+            |_| Err("no status or config".into())
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn unknown_service_values_cannot_confirm_health_or_a_failure() {
+        for (state, mode) in [
+            ("Running", ""),
+            ("Running", "future"),
+            ("", "Auto"),
+            ("future", "Manual"),
+        ] {
+            let report = super::collect_services(
+                super::USB,
+                None,
+                |name| Ok(row(name, state, mode)),
+                || panic!(),
+                |_| panic!(),
+            )
+            .unwrap();
+            assert_eq!(report.issues[0].id, "status_unknown");
+        }
+    }
+    #[test]
+    fn missing_start_mode_is_not_a_verified_healthy_service() {
+        let snapshot = super::ServiceSnapshot {
+            services: vec![super::Win32Service {
+                name: Some("BTHSERV".into()),
+                state: Some("Running".into()),
+                start_mode: None,
+            }],
+            windows_11_workstation: None,
+        };
+        let report = super::build_report(super::BLUETOOTH, &snapshot);
+        assert_eq!(report.issues[0].id, "status_unknown");
+    }
+
     use super::{
         is_expected_stopped, service_start_mode_name, service_state_name, ServiceRunPolicy,
     };
